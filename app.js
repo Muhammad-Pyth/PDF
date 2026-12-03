@@ -6867,8 +6867,6 @@ function toggleContentSearchMode() {
 
     syncSemanticSearchUI();
 
-    sidebarSearchInput.focus();
-
     // With semantic search active nothing runs on its own, so show the plain
     // book tree until Enter / the icon is used (rather than leaving the
     // previous mode's results on screen).
