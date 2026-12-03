@@ -1,0 +1,4193 @@
+/* ── Base & Variables ── */
+:root {
+    --font-body: 'Amiri', 'Scheherazade New', serif;
+    --font-heading: 'Amiri', 'Scheherazade New', serif;
+    --font-footnote: 'Noto Naskh Arabic', 'Scheherazade New', serif;
+    --bg-primary: #f5f0e6;
+    --bg-secondary: #e8e0d0;
+    --bg-sidebar: #faf6ee;
+    --bg-reader: #fffdf7;
+    --text-primary: #2c241b;
+    --text-secondary: #5a4d3c;
+    --accent: #8b6914;
+    --accent-hover: #6b5010;
+    --border: #d4c9b8;
+    --shadow: rgba(0,0,0,0.08);
+    --slide-bg: #fffef9;
+    --slide-border: #e0d8c8;
+    --footnote-bg: #f9f5ed;
+    --footnote-border: #c9b896;
+}
+
+* { box-sizing: border-box; margin: 0; padding: 0; }
+
+/* Form controls don't inherit the page font by default in most browsers'
+   UA stylesheets — button/input/select/textarea fall back to the system
+   UI font unless told otherwise. Set this once, globally, so every button
+   (toolbar, modals, anything added later) matches --font-body automatically
+   instead of needing a font-family repeated on each new selector. */
+button, input, select, textarea {
+    font-family: inherit;
+}
+
+html, body {
+    height: 100%;
+    font-family: var(--font-body);
+    background: var(--bg-primary);
+    color: var(--text-primary);
+    direction: rtl;
+    overflow: hidden;
+}
+
+/* ── Top Bar ── */
+#top-bar {
+    position: fixed;
+    top: 0; right: 0; left: 0;
+    height: 56px;
+    background: var(--bg-secondary);
+    border-bottom: 2px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 24px;
+    z-index: 1000;
+}
+
+.logo {
+    font-size: 1.2rem;
+    font-weight: 700;
+    color: var(--accent);
+}
+
+.controls {
+    display: flex;
+    gap: 6px;
+    align-items: center;
+    flex-wrap: nowrap;
+}
+
+/* Every top-bar control (buttons + select) shares one uniform size —
+   previously only the four ⚡📑⏹📋 buttons used this smaller sizing via
+   .btn-secondary-small (now removed); standardizing everything down to
+   that size, plus the tighter .controls gap above, is what makes room
+   for الدرر/الترجمات without wrapping to a second row or introducing a
+   horizontal scrollbar. */
+.controls button, .controls select {
+    padding: 8px 10px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: var(--bg-sidebar);
+    color: var(--text-primary);
+    font-family: var(--font-body);
+    font-size: 0.85rem;
+    cursor: pointer;
+    transition: all 0.2s;
+    white-space: nowrap;
+}
+
+.controls button:hover {
+    background: var(--accent);
+    color: white;
+    border-color: var(--accent);
+}
+
+.controls button.active-toggle {
+    background: var(--accent);
+    color: white;
+    border-color: var(--accent);
+}
+
+/* Disabled top-bar buttons (e.g. مطبوع with no linked PDF): dimmed, no hover tint. */
+.controls button:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+}
+.controls button:disabled:hover {
+    background: var(--bg-sidebar);
+    color: var(--text-primary);
+    border-color: var(--border);
+}
+
+/* ── ⚡ تمثيلات paused state ──
+   Distinct from .active-toggle's accent fill so "running" and "paused" are
+   never confused at a glance — amber/warning tint, same family as
+   #btn-shutdown's warning treatment but lighter since pausing isn't
+   destructive. */
+.controls button.paused-toggle,
+.btn-group button.paused-toggle {
+    background: #c8862a !important;
+    color: white;
+    border-color: #c8862a !important;
+}
+
+.controls button.paused-toggle:hover,
+.btn-group button.paused-toggle:hover {
+    background: #b3761f !important;
+    border-color: #b3761f !important;
+}
+
+.embed-indicator {
+    margin-right: 4px;
+    font-size: 0.8rem;
+    cursor: default;
+}
+
+.pdf-indicator {
+    margin-right: 4px;
+    font-size: 0.8rem;
+    cursor: default;
+}
+
+/* Force-reimport checkbox + استيراد الفهارس button, grouped to read as
+   one control (checkbox sits to the button's left in RTL) — replaces the
+   former separate "إعادة الكل" label, whose text is now the checkbox's
+   title tooltip instead of a fixed-width label in the bar. */
+.btn-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 0 6px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: var(--bg-sidebar);
+}
+
+.btn-group #chk-import-toc-all-force {
+    cursor: pointer;
+    accent-color: var(--accent);
+}
+
+.btn-group button {
+    border: none !important;
+    background: none !important;
+    padding: 8px 4px !important;
+}
+
+.btn-group button:hover {
+    background: var(--accent) !important;
+    color: white;
+    border-radius: 4px;
+}
+
+/* The checkbox itself isn't a .btn-group button — its own hover has to be
+   triggered by hovering the group as a whole, not just the button part,
+   so the whole control reads as one hoverable unit (matching every other
+   single-piece toolbar button, which tints entirely on hover). */
+.btn-group:hover {
+    background: var(--accent);
+    border-color: var(--accent);
+}
+
+.btn-group:hover button {
+    color: white;
+}
+
+.btn-group:hover #chk-import-toc-all-force {
+    accent-color: white;
+}
+
+/* Busy state (btn.classList.add('active-toggle') while an import/refresh is
+   running) needs to win over the .btn-group button reset above, since that
+   reset uses !important on background/border. Mirrors .controls
+   button.active-toggle's look for buttons living inside a .btn-group. */
+.btn-group button.active-toggle {
+    background: var(--accent) !important;
+    color: white;
+    border-radius: 4px;
+}
+
+/* While busy, the checkbox needs the same tint the group gets on :hover --
+   otherwise it stays untinted the moment the cursor leaves the group
+   (which it always does once the import starts running in place). :has()
+   lets the checkbox react to its sibling button's state without JS having
+   to touch the checkbox directly. */
+.btn-group:has(button.active-toggle) {
+    background: var(--accent);
+    border-color: var(--accent);
+}
+
+.btn-group:has(button.active-toggle) #chk-import-toc-all-force {
+    accent-color: white;
+}
+
+/* ── Shutdown button: same base toolbar-button look, but with a subtle
+   warning tint since it's a destructive/disruptive action — distinct
+   from the neutral hover treatment every other toolbar button gets. ── */
+#btn-shutdown {
+    border-color: #b45050 !important;
+    color: #8b3a3a !important;
+}
+
+#btn-shutdown:hover {
+    background: #a83232 !important;
+    color: white !important;
+    border-color: #a83232 !important;
+}
+
+/* ── Shutdown confirm overlay ──
+   Ported from the Hub proxy's landing-page confirm dialog, restyled to
+   Shamela's own warm book-theme palette (var(--*) below) instead of the
+   Hub's purple gradient branding, so it reads as part of this app rather
+   than a mismatched borrowed component. */
+#shutdown-confirm-overlay {
+    display: none;
+    position: fixed;
+    inset: 0;
+    background: rgba(44, 36, 27, 0.55);
+    align-items: center;
+    justify-content: center;
+    z-index: 3000;             /* above the side drawers (1500), rail and modals */
+}
+
+#shutdown-confirm-overlay.show {
+    display: flex;
+}
+
+#shutdown-confirm-box {
+    background: var(--bg-reader);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 22px 26px;
+    max-width: 340px;
+    text-align: center;
+    box-shadow: 0 20px 50px rgba(0, 0, 0, 0.3);
+    font-family: var(--font-body);
+}
+
+#shutdown-confirm-box p {
+    margin: 0 0 16px;
+    color: var(--text-primary);
+    font-size: 0.95rem;
+    line-height: 1.6;
+}
+
+#shutdown-confirm-box .row {
+    display: flex;
+    gap: 10px;
+    justify-content: center;
+}
+
+#shutdown-confirm-box button {
+    font-family: var(--font-body);
+    font-size: 0.9rem;
+    font-weight: 600;
+    padding: 9px 18px;
+    border-radius: 8px;
+    cursor: pointer;
+    border: none;
+}
+
+#shutdown-confirm-yes {
+    background: #a83232;
+    color: white;
+}
+
+#shutdown-confirm-yes:hover {
+    background: #8b2727;
+}
+
+#shutdown-confirm-no {
+    background: var(--bg-secondary);
+    color: var(--accent);
+}
+
+#shutdown-confirm-no:hover {
+    background: var(--border);
+}
+
+/* ── Console log panel ──
+   Collapsible dark console strip pinned to the bottom of the viewport,
+   independent of the shutdown overlay/dead-msg above it. Kept in plain
+   LTR + monospace regardless of the RTL page direction, since the
+   content is server console output (mostly ASCII/English), not reading
+   content. */
+#log-panel {
+    display: none;
+    position: fixed;
+    bottom: 0; left: 0; right: 0;
+    height: 240px;
+    background: #1a1a1a;
+    border-top: 2px solid var(--border);
+    flex-direction: column;
+    z-index: 3100;             /* topmost: above drawers, modals and the shutdown confirmation */
+}
+
+#log-panel.show {
+    display: flex;
+}
+
+.log-panel-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 6px 12px;
+    background: #262626;
+    color: #ddd;
+    font-family: var(--font-body);
+    font-size: 0.85rem;
+    direction: rtl;
+    flex-shrink: 0;
+}
+
+.log-panel-header button {
+    background: none;
+    border: none;
+    color: #aaa;
+    font-size: 1.2rem;
+    line-height: 1;
+    cursor: pointer;
+    padding: 0 4px;
+}
+
+.log-panel-header button:hover {
+    color: white;
+}
+
+#log-content {
+    flex: 1;
+    overflow-y: auto;
+    padding: 8px 12px;
+    direction: ltr;
+    text-align: left;
+    font-family: 'Consolas', 'Courier New', monospace;
+    font-size: 0.8rem;
+    color: #d4d4d4;
+}
+
+.log-line {
+    white-space: pre-wrap;
+    word-break: break-all;
+    padding: 1px 0;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.03);
+}
+
+/* ── Post-shutdown message ──
+   Replaces the entire page content once the server has actually gone
+   down, so the (now-dead) app UI isn't left visibly stuck/broken behind
+   it — same purpose as the Hub's #dead-msg, restyled to Shamela's theme. */
+#shutdown-dead-msg {
+    display: none;
+    position: fixed;
+    inset: 0;
+    background: var(--text-primary);
+    color: var(--bg-reader);
+    align-items: center;
+    justify-content: center;
+    font-family: var(--font-body);
+    font-size: 1.1rem;
+    text-align: center;
+    padding: 20px;
+    z-index: 600;
+}
+
+#shutdown-dead-msg.show {
+    display: flex;
+}
+
+.focus-trigger {
+    margin-right: 6px;
+    font-size: 0.9rem;
+    color: var(--text-secondary);
+    cursor: pointer;
+    opacity: 0.55;
+    transition: opacity 0.15s, color 0.15s;
+}
+
+.focus-trigger:hover {
+    opacity: 1;
+    color: var(--accent);
+}
+
+/* Focus mode: hides every book node except the one currently focused on,
+   toggled by adding/removing this class — the existing tree-node markup,
+   click-to-expand behavior, and everything else about a node stays
+   completely unchanged, this purely controls visibility at the top level. */
+.tree-node.focus-hidden,
+.volume-group.focus-hidden,
+.cat-group.focus-hidden,
+.cat-author-divider.focus-hidden {
+    display: none;
+}
+
+#focus-breadcrumb {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 10px 14px;
+    background: var(--bg-secondary);
+    border-bottom: 1px solid var(--border);
+    font-size: 0.88rem;
+}
+
+/* #focus-breadcrumb's own display:flex (an ID selector, specificity 100)
+   would otherwise always beat the plain .hidden class rule (specificity
+   10) regardless of source order — meaning toggling the hidden class
+   from JS had no visible effect and the bar showed on every page load.
+   This explicit combined-selector override restores the correct
+   specificity so .hidden actually hides it. */
+#focus-breadcrumb.hidden {
+    display: none;
+}
+
+#focus-breadcrumb-back {
+    color: var(--accent);
+    cursor: pointer;
+    font-weight: 600;
+}
+
+#focus-breadcrumb-back:hover {
+    text-decoration: underline;
+}
+
+.focus-breadcrumb-sep {
+    color: var(--text-secondary);
+    opacity: 0.6;
+}
+
+#focus-breadcrumb-title {
+    color: var(--text-primary);
+    font-weight: 600;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+/* Refresh spinner */
+.spinner {
+    display: inline-block;
+    width: 13px;
+    height: 13px;
+    margin-left: 6px;
+    border: 2px solid rgba(255,255,255,0.4);
+    border-top-color: #fff;
+    border-radius: 50%;
+    vertical-align: middle;
+    animation: spin 0.7s linear infinite;
+}
+
+@keyframes spin { to { transform: rotate(360deg); } }
+
+/* ── Main Layout: SIDEBAR ON RIGHT (RTL) ── */
+#main-layout {
+    display: flex;
+    height: calc(100vh - 56px);
+    margin-top: 56px;
+    flex-direction: row-reverse;
+    position: relative; /* anchors #btn-sidebar-collapse's position: absolute */
+}
+
+/* ── Sidebar (Right) ── */
+#sidebar {
+    width: 320px;
+    min-width: 260px;
+    max-width: 600px;
+    flex: 0 0 auto;
+    background: var(--bg-sidebar);
+    border-left: 2px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+}
+
+/* Collapsed to a slim rail via #btn-sidebar-collapse (see
+   setupSidebarCollapse() in app.js) -- min-width/max-width both need
+   overriding too, since #sidebar's own min-width above would otherwise
+   floor the collapse at 260px instead of fully closing it. Content is
+   hidden with visibility rather than display:none so no child re-layout
+   (tree scroll position, search input state, etc.) is lost while
+   collapsed -- everything simply reappears exactly as it was on restore. */
+#sidebar.collapsed {
+    width: 0 !important;
+    min-width: 0 !important;
+    max-width: 0 !important;
+    border-left: none;
+}
+
+#sidebar.collapsed > * {
+    visibility: hidden;
+}
+
+/* Lives outside #sidebar (see index.html) so it stays reachable and
+   clickable even while #sidebar.collapsed hides everything inside it.
+   Positioned to sit right where the sidebar's own edge is, functioning
+   as a permanent handle regardless of collapse state. */
+#btn-sidebar-collapse {
+    position: absolute;
+    /* top/right are set inline by alignWithCatToggle() in app.js, from
+       #btn-cat-toggle's own live getBoundingClientRect() -- NOT a fixed
+       guessed pixel offset here. A static guess (top: 72px/right: 20px,
+       computed by hand from .sidebar-header's padding + #main-layout's
+       margin-top) previously drifted from where #btn-cat-toggle actually
+       renders, since #btn-sidebar-collapse is a SIBLING of #sidebar, not
+       inside it, and so shares none of its in-flow spacing automatically.
+       Reading the real rect keeps the two aligned regardless of any
+       future spacing/font change to either button. */
+    z-index: 15;
+}
+
+/* Draggable divider between the reader and the sidebar. Sits between them
+   in DOM order so it renders visually between them regardless of layout
+   direction. */
+#layout-splitter {
+    flex: 0 0 6px;
+    width: 6px;
+    cursor: col-resize;
+    background: var(--border);
+    position: relative;
+    z-index: 10;
+}
+
+#layout-splitter::after {
+    content: '';
+    position: absolute;
+    top: 0; bottom: 0;
+    right: -3px; left: -3px; /* widen the actual hit-area without widening the visible bar */
+}
+
+#layout-splitter:hover,
+#layout-splitter.dragging {
+    background: var(--accent);
+}
+
+.sidebar-header {
+    /* Label removed (see index.html) -- this now holds only
+       #btn-cat-toggle, so padding just needs to clear the button itself,
+       not a label-plus-button stack. #btn-sidebar-collapse no longer
+       anchors off this header at all (see alignWithCatToggle() in
+       app.js, now anchored directly to #btn-cat-toggle's own rect), so
+       there's no extra headroom to reserve here beyond normal padding. */
+    padding: 10px 20px;
+    background: var(--bg-secondary);
+    border-bottom: 1px solid var(--border);
+}
+
+/* ── Sidebar search (replaces the old popup modal) ──
+   No border-bottom here: this box and .toc-search-box directly below it
+   read as one continuous search zone rather than two separately-framed
+   blocks. They stay functionally distinct (server-wide search vs.
+   in-tree filter) -- only the visual seam between them is removed. */
+#sidebar-search {
+    position: relative;
+    padding: 6px 14px;
+    background: var(--bg-secondary);
+}
+
+#sidebar-search-input {
+    width: 100%;
+    padding: 5px 28px 5px 12px;
+    font-size: 0.95rem;
+    border: 1.5px solid var(--border);
+    border-radius: 7px;
+    font-family: var(--font-body);
+    background: var(--bg-reader);
+    color: var(--text-primary);
+    box-sizing: border-box;
+}
+
+#sidebar-search-input:focus {
+    outline: none;
+    border-color: var(--accent);
+}
+
+#sidebar-search-clear {
+    position: absolute;
+    left: 20px;
+    top: 14px;
+    background: none;
+    border: none;
+    font-size: 1.1rem;
+    line-height: 1;
+    color: var(--text-secondary);
+    cursor: pointer;
+    padding: 2px 4px;
+}
+
+#sidebar-search-clear:hover { color: var(--accent); }
+
+.sidebar-search-scope {
+    display: flex;
+    gap: 6px;
+    margin-top: 8px;
+}
+
+.scope-btn {
+    flex: 1;
+    padding: 5px 8px;
+    font-size: 0.82rem;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: var(--bg-reader);
+    color: var(--text-secondary);
+    font-family: var(--font-body);
+    cursor: pointer;
+    transition: all 0.15s;
+}
+
+.scope-btn:hover { border-color: var(--accent); }
+
+.scope-btn.active {
+    background: var(--accent);
+    color: white;
+    border-color: var(--accent);
+}
+
+#lbl-search-all-volumes {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 0.82rem;
+    color: var(--text-secondary);
+    cursor: pointer;
+    white-space: nowrap;
+    padding: 0 4px;
+}
+
+/* ── Optional semantic (meaning-based) search -- page-text mode only ──
+   The scope row now hosts up to four things (كل المكتبة / هذا الكتاب /
+   كل الأجزاء / the semantic checkbox) and must stay on ONE line at any
+   sidebar width: no wrapping, buttons may only shrink (with an ellipsis
+   at the very narrowest widths) while both checkbox labels keep their
+   size. These are override rules placed after the originals above, so
+   the original .sidebar-search-scope / .scope-btn rules stay as they were. */
+.sidebar-search-scope {
+    flex-wrap: nowrap;
+    gap: 4px;
+}
+
+.sidebar-search-scope .scope-btn {
+    min-width: 0;
+    padding: 5px 5px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+#lbl-search-semantic {
+    display: flex;
+    align-items: center;
+    flex: 0 0 auto;
+    gap: 4px;
+    font-size: 0.82rem;
+    color: var(--text-secondary);
+    cursor: pointer;
+    white-space: nowrap;
+    padding: 0 2px;
+}
+
+#lbl-search-semantic input { margin: 0; }
+
+#lbl-search-semantic.is-disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+}
+
+#lbl-search-semantic.is-disabled input { cursor: not-allowed; }
+
+/* Magnifier shown inside the search box only while semantic mode is on.
+   Sits on the right (the box's reading-start side, inside its existing
+   28px right padding), opposite the clear (x) button on the left. No
+   display rule here on purpose, so the .hidden class can hide it. */
+#sidebar-search-go {
+    position: absolute;
+    right: 20px;
+    top: 14px;
+    background: none;
+    border: none;
+    padding: 3px;
+    line-height: 0;
+    color: var(--text-secondary);
+    cursor: pointer;
+}
+
+#sidebar-search-go:hover { color: var(--accent); }
+
+#sidebar-search-go svg { display: block; }
+
+/* ── Sidebar: #book-tree sort controls ──
+   Toggle row reuses the .scope-btn idiom above (same border/radius/active
+   fill) so the sidebar doesn't grow a second button vocabulary, just at a
+   slightly smaller size since this row sits closer to the tree itself.
+   The letter bar below it is only rendered in أبجدي mode (see
+   renderLetterBar() in app.js). */
+#book-sort-bar {
+    padding: 6px 14px;
+    background: var(--bg-secondary);
+    border-bottom: 1px solid var(--border);
+}
+
+#book-sort-toggles {
+    display: flex;
+    gap: 5px;
+}
+
+.book-sort-btn {
+    flex: 1;
+    padding: 4px 6px;
+    font-size: 0.75rem;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: var(--bg-reader);
+    color: var(--text-secondary);
+    font-family: var(--font-body);
+    cursor: pointer;
+    white-space: nowrap;
+    transition: all 0.15s;
+}
+
+.book-sort-btn:hover { border-color: var(--accent); }
+
+.book-sort-btn.active {
+    background: var(--accent);
+    color: white;
+    border-color: var(--accent);
+}
+
+/* Wraps across as many rows as the sidebar width needs -- the sidebar is
+   user-resizable (see setupSplitter), so a fixed single-row layout would
+   clip letters at narrow widths. */
+#book-letter-bar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 2px;
+    margin-top: 7px;
+    padding-top: 7px;
+    border-top: 1px solid var(--border);
+}
+
+.letter-jump-btn {
+    min-width: 19px;
+    padding: 1px 3px;
+    font-size: 0.72rem;
+    line-height: 1.5;
+    border: none;
+    border-radius: 4px;
+    background: transparent;
+    color: var(--accent);
+    font-family: var(--font-body);
+    cursor: pointer;
+    transition: background 0.12s, color 0.12s;
+}
+
+.letter-jump-btn:hover {
+    background: var(--accent);
+    color: white;
+}
+
+/* Letters with no book under them stay visible (so the alphabet doesn't
+   reflow as the library changes) but read as clearly inert. */
+.letter-jump-btn.empty {
+    color: var(--border);
+    cursor: default;
+}
+
+.letter-jump-btn.empty:hover {
+    background: transparent;
+    color: var(--border);
+}
+
+/* Momentary highlight on whichever row a letter jump landed on, cleared
+   by a timeout in jumpToLetter(). */
+.letter-jump-target > .tree-label,
+.letter-jump-target > .volume-group-header {
+    background: rgba(139, 105, 20, 0.16);
+    border-radius: 5px;
+    transition: background 0.4s;
+}
+
+/* ── Sidebar: collapsible multi-volume book groups ── */
+.volume-group {
+    margin: 4px 0;
+}
+
+.volume-group-header {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    cursor: pointer;
+    padding: 6px 10px;
+    border-radius: 5px;
+    transition: background 0.15s;
+}
+
+.volume-group-header:hover {
+    background: var(--bg-secondary);
+}
+
+.volume-group-arrow {
+    font-size: 0.85rem;
+    color: var(--accent);
+    width: 16px;
+    text-align: center;
+    flex-shrink: 0;
+    cursor: pointer;
+    align-self: flex-start;
+    padding-top: 2px;
+}
+
+.volume-group-arrow.expanded {
+    color: #fff;
+    background: #4a7c3f;
+    border-radius: 50%;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 8px;
+    height: 8px;
+    font-size: 0.55rem;
+    padding-top: 0;
+}
+
+.volume-group-title {
+    font-size: 1rem;
+    font-weight: normal;
+    user-select: none;
+    flex: 1;
+}
+
+.volume-group-children {
+    padding-right: 16px;
+    display: none;
+}
+
+.volume-group-children.open {
+    display: block;
+}
+
+/* ── AI scope panel: multi-volume book groups ── */
+.ai-scope-group {
+    border-bottom: 1px solid var(--border);
+    padding-bottom: 4px;
+    margin-bottom: 4px;
+}
+
+.ai-scope-group-header {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 8px;
+    cursor: pointer;
+    font-family: var(--font-body);
+    font-size: 0.85rem;
+    font-weight: normal;
+}
+
+.ai-scope-group-header:hover { background: var(--bg-secondary); }
+
+.ai-scope-book-row-indented {
+    padding-right: 24px;
+}
+
+/* ── Search results panel (replaces the book tree while a query is active) ── */
+#sidebar-search-results {
+    flex: 1;
+    overflow-y: auto;
+    padding: 4px 8px 12px;
+}
+
+.search-results-summary {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 10px 8px 6px;
+    font-size: 0.82rem;
+    color: var(--text-secondary);
+}
+
+.search-back-btn {
+    background: none;
+    border: none;
+    color: var(--accent);
+    font-size: 0.85rem;
+    cursor: pointer;
+    font-family: var(--font-body);
+    text-decoration: underline;
+}
+
+.search-result-item {
+    padding: 10px 12px;
+    margin-bottom: 6px;
+    border: 1px solid var(--border);
+    cursor: pointer;
+    border-radius: 7px;
+    transition: background 0.15s, border-color 0.15s;
+    background: var(--bg-reader);
+}
+
+.search-result-item:hover {
+    background: var(--bg-secondary);
+    border-color: var(--accent);
+}
+
+.search-result-item.book-result .result-title {
+    margin-bottom: 0;
+}
+
+.search-result-item .result-title {
+    font-weight: 700;
+    color: var(--accent);
+    font-size: 0.95rem;
+}
+
+.search-result-item .result-meta {
+    font-size: 0.8rem;
+    color: var(--text-secondary);
+    margin: 3px 0;
+}
+
+.search-load-more-btn {
+    display: block;
+    width: 100%;
+    margin: 10px 0 4px;
+    padding: 9px 12px;
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    background: var(--bg-reader);
+    color: var(--accent);
+    font-weight: 600;
+    font-size: 0.85rem;
+    cursor: pointer;
+    transition: background 0.15s, border-color 0.15s;
+}
+
+.search-load-more-btn:hover {
+    background: var(--bg-secondary);
+    border-color: var(--accent);
+}
+
+.search-result-item .result-snippet {
+    font-size: 0.85rem;
+    color: var(--text-primary);
+    line-height: 1.6;
+}
+
+/* Shared highlight style: used both for matched terms inside search
+   result snippets and for the live in-page highlight after navigating
+   to a result. */
+mark, .search-hit {
+    background: #ffe066;
+    color: #2c241b;
+    padding: 0 2px;
+    border-radius: 3px;
+}
+
+/* Step 5 (crossref_remaining_plan.md): clickable cross-reference citation
+   spans in the library reader. Deliberately distinct from the yellow
+   mark/.search-hit highlight above — these are permanent, clickable
+   citation markers, not a transient search result. */
+.xref-ayah, .xref-hadith {
+    cursor: pointer;
+    text-decoration: underline;
+    text-decoration-style: dotted;
+    text-underline-offset: 2px;
+}
+.xref-ayah {
+    text-decoration-color: var(--accent);
+}
+.xref-ayah:hover {
+    background: rgba(139, 105, 20, 0.15);
+}
+.xref-hadith {
+    text-decoration-color: #2e7d32;
+}
+.xref-hadith:hover {
+    background: rgba(46, 125, 50, 0.12);
+}
+
+/* Confidence tiering (see crosswalk_bp.py's _confidence_tier / build_
+   crosswalk.py's scoring). All three tiers use the same dotted style,
+   distinguished only by underline color -- this OVERRIDES the ayah vs.
+   hadith color-coding above (.xref-ayah/.xref-hadith): a span can only
+   show one underline color, and confidence tier was chosen to take
+   priority over the ayah/hadith distinction here. */
+.xref-tier-candidate {
+    text-decoration-style: dotted;
+    text-decoration-color: #9e9e9e;
+}
+.xref-tier-likely {
+    text-decoration-style: dotted;
+    text-decoration-color: #f9a825;
+}
+.xref-tier-confirmed {
+    text-decoration-style: dotted;
+    text-decoration-color: #2e7d32;
+}
+
+/* Step 7 (crossref_remaining_plan.md): hover-balloon translation popover,
+   library-reader-only (created dynamically by app.js, not a static
+   element — see xrefGetHoverPopover()). Visually resembles qp.css's
+   .qp-popover, but lives here since this is a main-reader-only feature,
+   not part of the Quran Pedia modal. */
+.xref-hover-popover {
+    display: none;
+    position: absolute;
+    background: var(--bg-reader);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 10px 14px;
+    box-shadow: 0 8px 24px var(--shadow);
+    z-index: 2200;
+    font-size: 0.88rem;
+    max-width: 320px;
+    line-height: 1.6;
+    color: var(--text-secondary);
+    direction: ltr;
+    text-align: left;
+}
+.xref-hover-popover.show { display: block; }
+
+/* ── Instant TOC filter ── */
+/* A lightweight, complementary, purely client-side filter for whatever is
+   already visible/expanded in the tree below — distinct from the
+   server-side search box above (#sidebar-search), which searches the
+   whole library regardless of what's currently expanded. */
+.toc-search-box {
+    position: relative;
+    padding: 6px 14px;
+    background: var(--bg-secondary);
+    border-bottom: 1px solid var(--border);
+}
+
+#toc-search-input {
+    width: 100%;
+    padding: 5px 28px 5px 12px;
+    font-size: 0.95rem;
+    border: 1.5px solid var(--border);
+    border-radius: 7px;
+    font-family: var(--font-body);
+    background: var(--bg-reader);
+    color: var(--text-primary);
+}
+
+#toc-search-input:focus {
+    outline: none;
+    border-color: var(--accent);
+}
+
+.toc-search-clear {
+    position: absolute;
+    left: 20px;
+    top: 50%;
+    transform: translateY(-50%);
+    background: none;
+    border: none;
+    font-size: 1.1rem;
+    line-height: 1;
+    color: var(--text-secondary);
+    cursor: pointer;
+    padding: 2px 4px;
+}
+
+.toc-search-clear:hover { color: var(--accent); }
+
+#book-tree {
+    flex: 1;
+    overflow-y: auto;
+    padding: 12px 8px;
+}
+
+/* Tree Nodes */
+.tree-node {
+    margin: 4px 0;
+}
+
+.tree-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    cursor: pointer;
+    padding: 6px 10px;
+    border-radius: 5px;
+    transition: background 0.15s;
+    width: 100%;
+}
+
+.tree-toggle:hover {
+    background: var(--bg-secondary);
+}
+
+.tree-arrow {
+    font-size: 0.75rem;
+    color: var(--accent);
+    width: 16px;
+    text-align: center;
+    align-self: flex-start;
+    padding-top: 2px;
+}
+
+.tree-arrow.leaf {
+    visibility: hidden;
+}
+
+.tree-arrow-child {
+    font-size: 1rem;
+}
+
+.tree-label {
+    font-size: 1rem;
+    user-select: none;
+}
+
+.tree-children {
+    padding-right: 24px;
+    display: none;
+}
+
+.tree-children.open {
+    display: block;
+}
+
+.tree-heading {
+    padding: 4px 10px 4px 0;
+    cursor: pointer;
+    font-size: 0.92rem;
+    color: var(--text-secondary);
+    border-radius: 4px;
+    transition: background 0.15s;
+}
+
+.tree-heading:hover {
+    background: var(--bg-secondary);
+    color: var(--accent);
+}
+
+.tree-heading.level-1 { font-weight: 700; color: var(--text-primary); }
+.tree-heading.level-2 { padding-right: 12px; }
+.tree-heading.level-3 { padding-right: 24px; font-size: 0.88rem; }
+.tree-heading.level-4 { padding-right: 36px; font-size: 0.85rem; }
+.tree-heading.level-5 { padding-right: 48px; font-size: 0.82rem; }
+.tree-heading.level-6 { padding-right: 60px; font-size: 0.8rem; }
+
+/* Active heading highlight (distinct from the active *book* highlight) */
+.tree-heading.active-heading {
+    background: var(--accent);
+    color: white;
+    font-weight: 600;
+}
+
+.tree-import-toc {
+    padding: 5px 10px 5px 0;
+    cursor: pointer;
+    font-size: 0.82rem;
+    color: var(--accent);
+    border-radius: 4px;
+    transition: background 0.15s;
+    white-space: nowrap;
+}
+
+.tree-import-toc:hover {
+    background: var(--bg-secondary);
+}
+
+.tree-import-toc.loading {
+    color: var(--text-secondary);
+    cursor: wait;
+}
+
+/* Library write lock (frontend half — see app.js's setLibraryOpsBusy and
+   app.py's _library_write_lock): applied to the three per-book action
+   rows (import-shamela/import-local/link-toc) while ANY of the seven
+   library-writing operations is running elsewhere, so the user can't
+   start a second one that the backend would just reject with a 409.
+   These rows are plain divs, not real <button> elements, so there's no
+   native `disabled` attribute — greyed out + pointer-events:none does the
+   same job. Doesn't reuse .tree-import-toc.loading's own styling since
+   that means "this specific row is the one currently working"; this
+   means "some OTHER operation is running, so this row can't be used
+   right now" — a different state that needs to look visually distinct
+   from both idle and its own loading state. */
+.tree-import-toc.action-disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+    pointer-events: none;
+}
+
+.tree-action-line {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    border-bottom: 1px dashed var(--border);
+    margin-bottom: 4px;
+    padding-bottom: 4px;
+}
+
+.tree-action-line:last-child {
+    border-bottom: none;
+    margin-bottom: 0;
+}
+
+.tree-node.active > .tree-toggle {
+    background: var(--accent);
+    color: white;
+}
+
+.tree-node.active > .tree-toggle .tree-arrow {
+    color: white;
+}
+
+.tree-node.active > .tree-toggle .focus-trigger {
+    color: white;
+    opacity: 0.85;
+}
+
+.tree-node.active > .tree-toggle .focus-trigger:hover {
+    opacity: 1;
+    color: white;
+}
+
+/* ── Reader (Left/Center) ── */
+#reader {
+    flex: 1;
+    overflow-y: auto;
+    background: var(--bg-reader);
+    padding: 40px 60px;
+    position: relative;
+}
+
+#welcome {
+    text-align: center;
+    padding-top: 15vh;
+}
+
+#welcome h1 {
+    font-size: 2.2rem;
+    color: var(--accent);
+    margin-bottom: 20px;
+}
+
+#welcome p {
+    font-size: 1.15rem;
+    color: var(--text-secondary);
+    line-height: 2;
+}
+
+/* ── Reader tab strip + content area ──
+   #content-area replaces #pdf-pane/#reader as the direct flex child of
+   #main-layout (taking the same flex:1 role), wrapping #tab-strip above
+   a #content-row that holds #pdf-pane + #pdf-layout-splitter + #reader
+   exactly as they were laid out directly under #main-layout before --
+   same row-reverse behavior, moved one level in, so pdf-pane/splitter/
+   reader's own DOM-order-driven left/right positioning (see #pdf-pane's
+   own comment below) is unchanged. #tab-strip only ever renders once a
+   2nd tab is intentionally opened (team decision) -- .hidden (set by
+   tabs.js renderTabStrip) removes it from the flow entirely, so a
+   single-tab session looks pixel-identical to before this feature
+   existed.
+
+   Staying visible while #book-content scrolls (team requirement) is
+   achieved by LAYOUT, not by #tab-strip's own position: sticky --
+   #reader is the actual scrolling element (overflow-y: auto), and
+   #tab-strip sits as #content-row's sibling, entirely outside #reader's
+   scroll box, so it's never carried away by that scroll in the first
+   place. position: sticky is set anyway as a defensive no-op (correct
+   and harmless given the current structure, and it becomes the thing
+   actually doing the work if #tab-strip ever ends up nested inside a
+   scrolling ancestor after some future layout change) rather than
+   something the current visible-during-scroll behavior depends on. */
+#content-area {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    min-width: 0; /* allows children to shrink below their content size in a flex column, same as #reader's own flex:1 needed */
+    overflow: hidden;
+}
+
+#content-row {
+    flex: 1;
+    display: flex;
+    flex-direction: row-reverse; /* mirrors #main-layout's own row-reverse, see #pdf-pane's comment */
+    min-height: 0; /* lets #reader's own overflow-y: auto actually scroll instead of growing the row */
+    overflow: hidden;
+}
+
+#tab-strip {
+    flex: 0 0 auto;
+    position: sticky;
+    top: 0;
+    z-index: 5;
+    display: flex;
+    flex-direction: row;
+    gap: 2px;
+    padding: 4px 8px 0;
+    background: var(--bg-sidebar);
+    border-bottom: 2px solid var(--border);
+    overflow-x: auto;
+    overflow-y: hidden;
+}
+
+#tab-strip.hidden {
+    display: none;
+}
+
+.reader-tab {
+    flex: 0 0 auto;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    max-width: 180px;
+    padding: 6px 10px;
+    border-radius: 6px 6px 0 0;
+    background: var(--bg-reader);
+    border: 1px solid var(--border);
+    border-bottom: none;
+    cursor: pointer;
+    color: var(--text-secondary);
+}
+
+.reader-tab.active {
+    background: var(--bg-reader);
+    color: var(--text-primary);
+    border-color: var(--accent);
+    font-weight: 600;
+}
+
+.reader-tab:hover:not(.active) {
+    background: var(--bg-sidebar);
+    filter: brightness(0.97);
+}
+
+.reader-tab-label {
+    /* Team decision: truncate, never show the full title in the tab
+       itself (especially long titles) -- full text still available via
+       the element's own title attribute (native hover tooltip), set in
+       tabs.js renderTabStrip. */
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 0.85rem;
+}
+
+.reader-tab-close {
+    flex: 0 0 auto;
+    background: none;
+    border: none;
+    color: inherit;
+    opacity: 0.6;
+    font-size: 1rem;
+    line-height: 1;
+    cursor: pointer;
+    padding: 0 2px;
+}
+
+.reader-tab-close:hover {
+    opacity: 1;
+}
+
+/* ── Linked-PDF split view ──
+   Sits before #reader in DOM order; #content-row's row-reverse (see
+   above) makes DOM-first the visually-leftmost item, so with sidebar
+   already rightmost this renders, left to right: pdf-pane, splitter,
+   reader, splitter, sidebar -- matching the spec (Sidebar, Text, PDF,
+   right to left). Starts at 50% of the layout width (set inline as a px
+   value by setupPdfSplitter() in app.js, same pattern as #sidebar's
+   width) and is user-resizable via #pdf-layout-splitter; #reader keeps
+   flex: 1 so it always fills whatever space #pdf-pane doesn't take.
+   .hidden (the app's existing utility class, now restated below at
+   matching specificity -- see #pdf-pane.hidden) removes it from the flex
+   flow entirely when the toggle is off, letting #reader reclaim the full
+   width exactly as before this feature existed. */
+#pdf-pane {
+    flex: 0 0 auto;
+    width: 50%;
+    min-width: 280px;
+    display: flex;
+    flex-direction: column;
+    background: var(--bg-reader);
+    border-left: 2px solid var(--border);
+    overflow: hidden;
+    position: relative; /* anchors #pdf-pane-jumpbox */
+}
+
+#pdf-pane-toolbar {
+    flex: 0 0 auto;
+    padding: 8px 16px;
+    background: var(--bg-secondary);
+    border-bottom: 1px solid var(--border);
+    font-size: 0.85rem;
+    color: var(--text-secondary);
+    text-align: center;
+}
+
+/* Continuous vertical scroll surface (see pdf-viewer.js's file-level
+   note: fixed-height placeholders stacked here, natural scrollbar/wheel
+   traversal across page boundaries -- replaces the earlier single-page-
+   redrawn-per-request model, so no drag-to-pan affordance is needed
+   here; the browser's own scrolling already provides that. */
+#pdf-pane-viewer {
+    flex: 1;
+    overflow-y: auto;
+    overflow-x: hidden;
+    padding: 16px 0;
+    /* No cursor rule here on purpose: this element owns the native
+       scrollbar, and a `cursor` set on it paints over that scrollbar too
+       (there's no CSS-only way to exclude just the scrollbar track from
+       an element's own cursor styling) -- so a `grab` hand here would
+       show up while hovering the scrollbar itself, which isn't how
+       native scrollbars behave anywhere else. The grab/grabbing cursor
+       instead lives on #pdf-pane-content below, the inner wrapper that
+       holds only the actual page content, not the scrollbar. */
+}
+
+/* Inner wrapper (created in pdf-viewer.js's ensureConfigured(), holding
+   the actual page placeholders) that #pdf-pane-viewer's own layout rules
+   used to apply to directly -- moved here so the grab cursor (and the
+   mousedown listener driving click-hold-drag-to-scroll, see
+   setupControls() in pdf-viewer.js) only ever cover the real page
+   content, never #pdf-pane-viewer's own native scrollbar. */
+#pdf-pane-content {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    width: 100%;
+    gap: 12px;
+    cursor: grab; /* click-hold-drag-to-scroll -- see setupControls() in pdf-viewer.js */
+}
+
+#pdf-pane-content.pdf-pane-grabbing {
+    cursor: grabbing;
+}
+
+/* One per page (see buildPlaceholders() in pdf-viewer.js) -- width/height
+   are set inline per page from that page's own PDF.js viewport, so this
+   rule only supplies what's common to all of them. Holds either nothing
+   yet (not-yet-rendered, still just reserving correct scroll space) or
+   exactly one <canvas> once renderPage() has drawn it. */
+.pdf-page-placeholder {
+    flex: 0 0 auto;
+    background: #fff;
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.15);
+}
+
+.pdf-page-placeholder canvas {
+    display: block;
+    width: 100%;
+    height: 100%;
+}
+
+/* Jump-to-page box: floats bottom-center over the viewer, independent of
+   text-pane navigation entirely -- typing a page number and pressing
+   Enter (or clicking اذهب) leaps straight to that printed page within
+   the PDF alone. See setupPdfPaneControls() in pdf-viewer.js. */
+#pdf-pane-jumpbox {
+    position: absolute;
+    bottom: 14px;
+    left: 20px;
+    display: flex;
+    gap: 6px;
+    background: var(--bg-secondary);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 6px 8px;
+    box-shadow: 0 2px 10px rgba(0, 0, 0, 0.2);
+    z-index: 5;
+}
+
+#pdf-pane-jump-input {
+    width: 90px;
+    text-align: center;
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    background: var(--bg-reader);
+    color: var(--text-primary);
+    padding: 4px 6px;
+}
+
+#pdf-pane-jump-btn {
+    padding: 4px 12px;
+    border-radius: 4px;
+    border: none;
+    background: var(--accent);
+    color: #fff;
+    cursor: pointer;
+    font-size: 0.85rem;
+}
+
+#pdf-pane-jump-btn:hover {
+    filter: brightness(1.1);
+}
+
+/* #pdf-pane is styled via an ID selector (display: flex, specificity
+   1-0-0), which beats the shared .hidden utility class (display: none,
+   specificity 0-1-0) -- so toggling the "hidden" class alone never
+   actually hid this pane. Every other place in this file that needs an
+   ID-styled element to also respect .hidden (see #ai-panel.hidden,
+   #hk-detail-pane.hidden) restates display:none at matching specificity;
+   doing the same here is the actual fix, not just a cleanup. */
+#pdf-pane.hidden {
+    display: none;
+}
+
+/* Draggable divider between the PDF pane and the reader -- same
+   mechanics/markup pattern as #layout-splitter (sidebar<->reader), see
+   setupPdfSplitter() in app.js. Sits in DOM order between #pdf-pane and
+   #reader so it renders visually between them. */
+#pdf-layout-splitter {
+    flex: 0 0 6px;
+    width: 6px;
+    cursor: col-resize;
+    background: var(--border);
+    position: relative;
+    z-index: 10;
+}
+
+#pdf-layout-splitter.hidden {
+    display: none;
+}
+
+#pdf-layout-splitter::after {
+    content: '';
+    position: absolute;
+    top: 0; bottom: 0;
+    right: -3px; left: -3px;
+}
+
+#pdf-layout-splitter:hover,
+#pdf-layout-splitter.dragging {
+    background: var(--accent);
+}
+
+#book-content {
+    max-width: 900px;
+    margin: 0 auto;
+}
+
+.loading-msg, .error-msg, .empty-msg {
+    text-align: center;
+    padding: 40px;
+}
+
+.loading-msg { color: var(--accent); }
+.error-msg { color: #c00; }
+.empty-msg { color: var(--text-secondary); }
+
+/* ── SLIDE PAGES - Preserve ALL original formatting ── */
+.slide-page {
+    background: var(--slide-bg);
+    border: 1px solid var(--slide-border);
+    border-radius: 8px;
+    padding: 40px 50px;
+    margin-bottom: 30px;
+    box-shadow: 0 2px 8px var(--shadow);
+    min-height: 300px;
+    line-height: 2;
+    font-size: 1.15rem;
+    text-align: justify;
+    scroll-margin-top: 0;
+}
+
+/* CRITICAL: Preserve original inline styles from source HTML */
+.slide-page * {
+    /* Do NOT override colors, fonts, or sizes from source HTML */
+    /* Only set defaults when no inline style exists */
+}
+
+/* Headings: preserve original colors if they exist */
+.slide-page h1, .slide-page h2, .slide-page h3,
+.slide-page h4, .slide-page h5, .slide-page h6 {
+    font-family: var(--font-heading);
+    margin: 24px 0 16px 0;
+    scroll-margin-top: 0;
+}
+
+.slide-page [id] {
+    scroll-margin-top: 0;
+}
+
+/* Only apply default color if NO inline color style exists */
+.slide-page h1:not([style*="color"]):not([style*="COLOR"]),
+.slide-page h2:not([style*="color"]):not([style*="COLOR"]),
+.slide-page h3:not([style*="color"]):not([style*="COLOR"]),
+.slide-page h4:not([style*="color"]):not([style*="COLOR"]),
+.slide-page h5:not([style*="color"]):not([style*="COLOR"]),
+.slide-page h6:not([style*="color"]):not([style*="COLOR"]) {
+    color: var(--accent);
+}
+
+/* Legacy <font color="..."> attributes from the source HTML are rendered
+   natively by the browser at the lowest cascade priority. We deliberately
+   add no competing `color` rule for plain font/span elements here so that
+   original colors (e.g. the red hadith-text convention) always show
+   through untouched. (CSS's color: attr(color) does not exist in any
+   browser for the `color` property — it only works for `content` — so an
+   earlier attempt to "force" this via attr() was a no-op poorly disguised
+   as a fix; removed.) */
+
+/* Page header line used by the Shamela/"المكتبة الشاملة" source format:
+   book/part name on one side, printed page number on the other, with a
+   rule beneath. Re-created here with the app's own theme colors instead
+   of each file's embedded styling, so every book looks consistent. */
+.slide-page .PageHead {
+    font-style: italic;
+    font-weight: 700;
+    color: var(--text-secondary);
+    font-size: 0.95rem;
+    margin-bottom: 18px;
+    overflow: hidden;
+}
+
+.slide-page .PartName { float: right; }
+.slide-page .PageNumber { float: left; }
+
+.slide-page .PageHead hr {
+    clear: both;
+    margin-top: 10px;
+    border: none;
+    border-top: 1px solid var(--border);
+}
+
+/* Front-matter metadata labels (الكتاب:, المؤلف:, ...) */
+.slide-page .title:not([style*="color"]):not([style*="COLOR"]) {
+    color: var(--accent);
+    font-weight: 700;
+}
+
+/* Inline hadith/section markers (data-type="title") used for navigation */
+.slide-page [data-type="title"] {
+    font-weight: 700;
+}
+
+.slide-page [data-type="title"]:not([style*="color"]):not([style*="COLOR"]) {
+    color: var(--accent);
+}
+
+.slide-page h1 { font-size: 1.8rem; }
+.slide-page h2 { font-size: 1.5rem; }
+.slide-page h3 { font-size: 1.3rem; }
+
+/* Paragraphs: preserve line breaks but allow wrapping */
+.slide-page p {
+    margin-bottom: 16px;
+    white-space: pre-wrap;
+    word-wrap: break-word;
+}
+
+/* Preserve ALL original inline styles from source */
+.slide-page b, .slide-page strong,
+.slide-page i, .slide-page em,
+.slide-page u, .slide-page span,
+.slide-page font {
+    /* Let original HTML attributes and inline styles pass through */
+}
+
+/* ── FOOTNOTES - Properly styled and separated ── */
+/* Footnote blocks (full footnote text at bottom of page) */
+.slide-page .footnote,
+.slide-page .fn,
+.slide-page .hfootnote,
+.slide-page .hashiya,
+.slide-page .tafseel,
+.slide-page .hoshiya,
+.slide-page [class*="foot"],
+.slide-page [class*="hashiya"],
+.slide-page [class*="hoshiya"] {
+    display: block;
+    margin-top: 24px;
+    padding: 14px 18px;
+    background: var(--footnote-bg);
+    border-right: 3px solid var(--footnote-border);
+    border-radius: 0 6px 6px 0;
+    font-family: var(--font-footnote);
+    font-size: 0.88rem;
+    line-height: 1.8;
+    color: var(--text-secondary);
+}
+
+/* Footnote markers (superscript numbers like * or (1)) in main text */
+.slide-page sup,
+.slide-page .fn-marker,
+.slide-page .footnote-ref,
+.slide-page [class*="fn-ref"],
+.slide-page [class*="footnote-ref"] {
+    display: inline;
+    vertical-align: super;
+    font-size: 0.75em;
+    line-height: 0;
+    position: relative;
+    top: -0.3em;
+    color: var(--accent);
+    font-weight: bold;
+    margin: 0 2px;
+}
+
+/* Don't treat regular sup as block footnote */
+.slide-page sup:not(.footnote):not(.fn):not(.hfootnote) {
+    display: inline;
+    vertical-align: super;
+    font-size: 0.75em;
+    line-height: 0;
+    position: relative;
+    top: -0.3em;
+}
+
+/* (The search UI now lives in the sidebar — see #sidebar-search and
+   #sidebar-search-results above — replacing the old popup modal.) */
+
+/* ── AI Panel (Left) ── */
+#ai-panel {
+    position: fixed;
+    top: 56px; left: 0; bottom: 0;
+    width: 380px;
+    background: var(--bg-sidebar);
+    border-right: 2px solid var(--border);
+    box-shadow: 4px 0 16px var(--shadow);
+    z-index: 1500;
+    display: flex;
+    flex-direction: column;
+    transition: transform 0.3s ease;
+}
+
+#ai-panel.hidden {
+    transform: translateX(-100%);
+}
+
+.panel-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    padding: 14px 18px;
+    background: var(--bg-secondary);
+    border-bottom: 1px solid var(--border);
+    gap: 10px;
+}
+
+.panel-header-actions {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+}
+
+.panel-header h3 {
+    font-size: 1.05rem;
+    color: var(--accent);
+}
+
+.ai-agent-selector {
+    padding: 12px 18px;
+    border-bottom: 1px solid var(--border);
+    background: var(--bg-secondary);
+}
+
+.ai-agent-selector label {
+    display: block;
+    margin-bottom: 6px;
+    font-size: 0.85rem;
+    color: var(--text-secondary);
+}
+
+.ai-agent-selector select {
+    width: 100%;
+    padding: 8px 10px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: var(--bg-reader);
+    color: var(--text-primary);
+    font-family: var(--font-body);
+    font-size: 0.95rem;
+}
+
+.ai-agent-selector select:focus {
+    outline: none;
+    border-color: var(--accent);
+}
+
+.ai-mode-selector {
+    padding: 12px 18px;
+    border-bottom: 1px solid var(--border);
+    background: var(--bg-secondary);
+}
+
+.ai-mode-selector label {
+    display: block;
+    margin-bottom: 6px;
+    font-size: 0.85rem;
+    color: var(--text-secondary);
+}
+
+.ai-mode-selector select {
+    width: 100%;
+    padding: 8px 10px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: var(--bg-reader);
+    color: var(--text-primary);
+    font-family: var(--font-body);
+    font-size: 0.95rem;
+}
+
+.ai-mode-selector select:focus {
+    outline: none;
+    border-color: var(--accent);
+}
+
+.ai-topk-selector {
+    padding: 12px 18px;
+    border-bottom: 1px solid var(--border);
+    background: var(--bg-secondary);
+}
+
+.ai-topk-selector label {
+    display: block;
+    margin-bottom: 6px;
+    font-size: 0.85rem;
+    color: var(--text-secondary);
+}
+
+.ai-topk-selector input {
+    width: 100%;
+    padding: 8px 10px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: var(--bg-reader);
+    color: var(--text-primary);
+    font-family: var(--font-body);
+    font-size: 0.95rem;
+    box-sizing: border-box;
+}
+
+.ai-topk-selector input:focus {
+    outline: none;
+    border-color: var(--accent);
+}
+
+.ai-scope-selector {
+    position: relative;
+    padding: 12px 18px;
+    border-bottom: 1px solid var(--border);
+    background: var(--bg-secondary);
+}
+
+#btn-ai-scope {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 8px 10px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: var(--bg-reader);
+    color: var(--text-primary);
+    font-family: var(--font-body);
+    font-size: 0.9rem;
+    cursor: pointer;
+}
+
+#btn-ai-scope:hover { border-color: var(--accent); }
+
+.ai-scope-arrow {
+    font-family: var(--font-body);
+    color: var(--text-secondary);
+    font-size: 0.8rem;
+}
+
+#ai-scope-panel {
+    position: absolute;
+    top: calc(100% - 2px);
+    left: 18px;
+    right: 18px;
+    z-index: 20;
+    background: var(--bg-reader);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.15);
+    max-height: 280px;
+    display: flex;
+    flex-direction: column;
+}
+
+#ai-scope-panel.hidden { display: none; }
+
+.ai-scope-panel-header {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    padding: 8px;
+    border-bottom: 1px solid var(--border);
+}
+
+#ai-scope-filter {
+    flex: 1 1 100%;
+    padding: 6px 8px;
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    background: var(--bg-secondary);
+    color: var(--text-primary);
+    font-family: var(--font-body);
+    font-size: 0.85rem;
+    min-width: 0;
+}
+
+#ai-scope-filter:focus {
+    outline: none;
+    border-color: var(--accent);
+}
+
+#ai-scope-select-all {
+    flex: 1 1 auto;
+    padding: 6px 10px;
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    background: var(--bg-secondary);
+    color: var(--text-secondary);
+    font-family: var(--font-body);
+    font-size: 0.8rem;
+    cursor: pointer;
+    white-space: nowrap;
+}
+
+#ai-scope-select-all:hover { border-color: var(--accent); color: var(--text-primary); }
+
+#ai-scope-clear {
+    flex: 1 1 auto;
+    padding: 6px 10px;
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    background: var(--bg-secondary);
+    color: var(--text-secondary);
+    font-family: var(--font-body);
+    font-size: 0.8rem;
+    cursor: pointer;
+    white-space: nowrap;
+}
+
+#ai-scope-clear:hover { border-color: var(--accent); color: var(--text-primary); }
+
+#ai-scope-book-list {
+    overflow-y: auto;
+    padding: 4px 0;
+}
+
+.ai-scope-book-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 10px;
+    font-family: var(--font-body);
+    font-size: 0.85rem;
+    color: var(--text-primary);
+    cursor: pointer;
+}
+
+.ai-scope-book-row:hover { background: var(--bg-secondary); }
+
+.ai-scope-book-row input[type="checkbox"] {
+    flex-shrink: 0;
+}
+
+.ai-scope-empty {
+    padding: 12px;
+    text-align: center;
+    font-family: var(--font-body);
+    color: var(--text-secondary);
+    font-size: 0.85rem;
+}
+
+#close-ai {
+    background: none;
+    border: none;
+    font-size: 1.5rem;
+    cursor: pointer;
+    color: var(--text-secondary);
+}
+
+#ai-messages {
+    flex: 1;
+    overflow-y: auto;
+    padding: 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+}
+
+.ai-message {
+    padding: 12px 14px;
+    border-radius: 10px;
+    line-height: 1.9;
+    font-size: 0.95rem;
+    max-width: 100%;
+}
+
+.ai-message.user {
+    background: var(--accent);
+    color: white;
+    align-self: flex-end;
+    border-bottom-left-radius: 2px;
+}
+
+.ai-message.bot {
+    background: var(--bg-reader);
+    border: 1px solid var(--border);
+    color: var(--text-primary);
+    align-self: flex-start;
+    border-bottom-right-radius: 2px;
+}
+
+.ai-copy-btn {
+    display: block;
+    margin-top: 10px;
+    padding: 4px 10px;
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    background: var(--bg-secondary);
+    color: var(--text-secondary);
+    font-family: var(--font-body);
+    font-size: 0.8rem;
+    cursor: pointer;
+}
+
+.ai-copy-btn:hover {
+    border-color: var(--accent);
+    color: var(--text-primary);
+}
+
+.ai-sources-toggle {
+    display: inline-block;
+    margin-top: 10px;
+    padding-top: 8px;
+    border-top: 1px dashed var(--border);
+    font-size: 0.85rem;
+    color: var(--accent);
+    cursor: pointer;
+    user-select: none;
+}
+
+.ai-sources-toggle:hover {
+    text-decoration: underline;
+}
+
+.ai-sources-box {
+    margin-top: 6px;
+}
+
+.ai-sources-box.hidden {
+    display: none;
+}
+
+.ai-message.bot .source-citation {
+    display: block;
+    padding: 4px 0;
+    font-size: 0.85rem;
+    color: var(--accent);
+    cursor: pointer;
+}
+
+.ai-message.bot .source-citation:hover {
+    text-decoration: underline;
+}
+
+/* Inline citations INSIDE the answer text itself (e.g. "[المصدر: ...]"),
+   turned into links by linkifyCitationMarkers() in app.js -- distinct
+   from .source-citation above, which styles the separate "المصادر (n)"
+   structured list, not text inside the answer body. Kept visually
+   understated (no color change, dotted underline) since these are dense,
+   frequent, and inline with normal reading text -- a bright/solid link
+   color here would make the answer look more like a hyperlink-riddled
+   webpage than prose. */
+.ai-citation-link {
+    color: inherit;
+    text-decoration: underline dotted;
+    text-underline-offset: 2px;
+    cursor: pointer;
+}
+
+.ai-citation-link:hover {
+    color: var(--accent);
+    text-decoration-style: solid;
+}
+
+/* Saved Ask-history blocks: question + answer + citations (labels only,
+   no snippet text) + action row (نسخ / نسخ المقتطفات / مسح). */
+.ai-history-block {
+    display: flex;
+    flex-direction: column;
+    padding-bottom: 12px;
+    border-bottom: 1px dashed var(--border);
+}
+
+.ai-history-block .source-citation {
+    display: block;
+    padding: 4px 0;
+    font-size: 0.85rem;
+    color: var(--accent);
+}
+
+.ai-history-actions {
+    display: flex;
+    gap: 8px;
+    margin-top: 10px;
+    flex-wrap: wrap;
+}
+
+.ai-history-actions .ai-copy-btn {
+    display: inline-block;
+    margin-top: 0;
+}
+
+.ai-clear-block-btn:hover {
+    border-color: #c0392b;
+    color: #c0392b;
+}
+
+/* Collapsed-by-default question row: arrow + question text (clickable to
+   expand/collapse the answer body below) + a small icon button to open
+   the same block in a modal, without needing to expand it inline first. */
+.ai-history-question-row {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    cursor: pointer;
+    padding: 4px 0;
+}
+
+.ai-history-arrow {
+    color: var(--text-secondary);
+    font-size: 0.85rem;
+    flex-shrink: 0;
+}
+
+.ai-history-question {
+    flex: 1;
+    font-weight: bold;
+    color: var(--text-primary);
+}
+
+.ai-history-open-btn {
+    flex-shrink: 0;
+    border: none;
+    background: none;
+    cursor: pointer;
+    font-size: 0.95rem;
+    opacity: 0.7;
+    padding: 0 4px;
+}
+
+.ai-history-open-btn:hover {
+    opacity: 1;
+}
+
+.ai-history-body {
+    padding-top: 6px;
+}
+
+/* Modal reading view for a single block — same content and live buttons
+   as the collapsed list item, just with room to read comfortably. */
+.ai-block-modal-overlay {
+    position: fixed;
+    inset: 0;
+    background: rgba(0, 0, 0, 0.55);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 24px;
+    z-index: 2000;
+    padding: 24px;
+}
+
+/* When a citation inside .ai-block-modal is clicked, .ai-source-box is
+   added as a second child of THIS SAME overlay (see
+   openSourceOverlayBesideModal() in app.js) rather than a second stacked
+   overlay -- the existing align-items/justify-content: center above then
+   centers the pair as one group automatically, giving equal left/right
+   margins with no extra positioning math, and outside-click-closes-both
+   falls out of the single backdrop's own existing behavior for free. The
+   .paired class only exists to let .ai-block-modal shrink to make room;
+   the centering itself needs no override. */
+.ai-block-modal-overlay.paired .ai-block-modal {
+    max-width: 460px;
+}
+
+.ai-source-box {
+    position: relative;
+    background: var(--bg-reader);
+    border-radius: 10px;
+    padding: 28px 22px 20px;
+    max-width: 460px;
+    width: 100%;
+    max-height: 80vh;
+    overflow-y: auto;
+    box-shadow: 0 8px 30px rgba(0, 0, 0, 0.35);
+}
+
+/* .ai-block-modal-close is `position: absolute`, anchored to the nearest
+   positioned ancestor -- here that's .ai-source-box/.ai-source-overlay-pane
+   themselves, which are ALSO the scrolling container (overflow-y: auto).
+   An absolutely-positioned child still scrolls with the content of its
+   positioned ancestor, so as soon as the citation overlay's initial
+   up-edge autoload (see initSourceOverlayScroller() in app.js) prepends
+   slides above the target on open, the button scrolls away with them and
+   becomes unreachable without manually scrolling back to the very top.
+   `sticky` keeps it pinned to the top of the visible scrolled viewport
+   instead. Scoped to just these two containers (direct-child selector)
+   so every other modal sharing .ai-block-modal-close, some of which
+   override its position entirely (.cat-curtain-header, .hk-modal-header),
+   is unaffected.
+   Overriding `top`/`right` here too: the base rule's values are measured
+   from .ai-source-box's *padding edge* (correct for `absolute`), but
+   `sticky` measures from the *scrollport* instead, so re-using them would
+   offset from the wrong box. `display: block` + `margin-inline-start: auto`
+   (the RTL-correct, no-float way to push a block element to the visual
+   end of its line -- right, in this app's RTL layout, matching the base
+   rule's existing `right: 12px` convention) replaces `float`, so the
+   button stays a normal in-flow child while remaining sticky: it still
+   takes up its own line at the top of the scrolling content, so nothing
+   needs a negative margin to compensate, and .ai-source-overlay-body
+   simply flows below it. */
+.ai-source-box > .ai-block-modal-close,
+.ai-source-overlay-pane > .ai-block-modal-close {
+    position: sticky;
+    top: 0;
+    right: auto;
+    display: block;
+    margin-inline-start: auto;
+    background: var(--bg-reader);
+    border-radius: 50%;
+    padding: 2px 8px;
+}
+
+.ai-source-overlay-body {
+    margin-top: 8px;
+}
+
+/* Neighboring slides fetched around the citation target (see
+   initSourceOverlayScroller() in app.js) reuse .slide-page as-is, so the
+   source overlay looks like an actual page from the book, not a stripped-
+   down excerpt view. */
+.ai-source-slides-wrap .slide-page {
+    margin-bottom: 16px;
+}
+
+/* The one slide actually being cited, distinguished from its
+   lazily-loaded neighbors by a subtle border only -- no heavier
+   treatment (background tint, etc.), since the neighbors are real book
+   content too and shouldn't read as "dimmed" or secondary. */
+.ai-source-target-slide {
+    border: 2px solid var(--accent) !important;
+}
+
+/* Small status line shown at the top/bottom edge of the loaded slide
+   stack while a lazy-load batch is in flight; empty (and invisible via
+   :empty) the rest of the time. */
+.ai-source-edge-status {
+    text-align: center;
+    font-size: 0.85rem;
+    color: var(--text-secondary);
+    padding: 6px 0;
+}
+
+.ai-source-edge-status:empty {
+    padding: 0;
+}
+
+.ai-source-title {
+    font-weight: bold;
+    color: var(--accent);
+    margin-bottom: 10px;
+    padding-bottom: 8px;
+    border-bottom: 1px solid var(--border);
+}
+
+/* Citation link opened from the main AI pane (not the 🔍 modal): a
+   standalone overlay covering exactly the reader's own box, beside the
+   still-open #ai-panel -- left/right match #ai-panel's own width and
+   #sidebar's DEFAULT width respectively (see design discussion: this is
+   an overlay, so it sits on top of a resized sidebar regardless, no live
+   width-tracking needed). Not centered like the modal pair above: this
+   fills its whole lane rather than floating within it. */
+.ai-source-overlay-pane {
+    position: fixed;
+    top: 56px;
+    /* 380px = the Ask panel's width. While the Chat drawer is open, side-drawers.js sets
+       --left-drawer-w to that drawer's width so this overlay opens beside it instead. */
+    left: var(--left-drawer-w, 380px);
+    right: 320px;
+    bottom: 0;
+    background: var(--bg-reader);
+    border-right: 2px solid var(--border);
+    border-left: 2px solid var(--border);
+    box-shadow: 0 0 20px var(--shadow);
+    z-index: 1600;
+    padding: 20px 24px;
+    overflow-y: auto;
+}
+
+.ai-block-modal {
+    position: relative;
+    background: var(--bg-reader);
+    border-radius: 10px;
+    padding: 28px 22px 20px;
+    max-width: 640px;
+    width: 100%;
+    max-height: 80vh;
+    overflow-y: auto;
+    box-shadow: 0 8px 30px rgba(0, 0, 0, 0.35);
+}
+
+.ai-block-modal-close {
+    position: absolute;
+    top: 10px;
+    right: 12px;
+    border: none;
+    background: none;
+    font-size: 1.6rem;
+    line-height: 1;
+    cursor: pointer;
+    color: var(--text-secondary);
+}
+
+.ai-block-modal-close:hover {
+    color: var(--text-primary);
+}
+
+/* ── Generic app-styled alert modal (replaces native alert()) ──
+   See #app-alert-overlay in index.html / showAppAlert() in app.js. Reuses
+   .ai-block-modal-overlay/.ai-block-modal as the base, same convention as
+   .toc-report-modal below. One shared instance, reused per call. */
+.app-alert-modal {
+    max-width: 480px;
+    text-align: right;
+}
+
+#app-alert-overlay {
+    z-index: 2100; /* above the AI block modal (2000), since this can be opened from it (e.g. a failed delete inside the reading modal) */
+}
+
+#app-alert-message {
+    line-height: 1.7;
+    white-space: pre-line;
+    unicode-bidi: plaintext;
+    text-align: right;
+    margin: 4px 0 18px;
+}
+
+.app-alert-modal.app-alert-error #app-alert-message {
+    color: #a83232;
+}
+
+.app-alert-actions {
+    display: flex;
+    justify-content: flex-start;
+}
+
+#app-alert-ok {
+    font-size: 0.85rem;
+    padding: 6px 20px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: var(--accent);
+    color: white;
+    cursor: pointer;
+}
+
+#app-alert-ok:hover {
+    background: var(--accent-hover);
+}
+
+/* ── Generic app-styled confirm modal (replaces native confirm()) ──
+   See #app-confirm-overlay in index.html / showAppConfirm() in app.js.
+   Same base/convention as .app-alert-modal above; adds a second
+   (cancel) action and a danger-red confirm button since both current
+   uses are destructive deletes. */
+.app-confirm-modal {
+    max-width: 440px;
+    text-align: right;
+}
+
+#app-confirm-overlay {
+    z-index: 2100; /* above the AI block modal (2000), since this can be opened from it (e.g. مسح inside the reading modal) */
+}
+
+#app-confirm-message {
+    line-height: 1.7;
+    white-space: pre-line;
+    margin: 4px 0 18px;
+}
+
+.app-confirm-actions {
+    display: flex;
+    justify-content: flex-start;
+    gap: 8px;
+}
+
+.app-confirm-actions button {
+    font-size: 0.85rem;
+    padding: 6px 20px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    cursor: pointer;
+}
+
+#app-confirm-cancel {
+    background: var(--bg-sidebar);
+    color: var(--text-secondary);
+}
+
+#app-confirm-cancel:hover {
+    background: var(--bg-secondary);
+}
+
+#app-confirm-ok {
+    background: #a83232;
+    border-color: #a83232;
+    color: white;
+}
+
+#app-confirm-ok:hover {
+    background: #8a2828;
+}
+
+/* ── Bulk TOC import (📑 استيراد الفهارس) completion report ──
+   See #toc-report-overlay in index.html / showTocImportReport() in app.js.
+   Reuses .ai-block-modal-overlay/.ai-block-modal as the base, same
+   convention as .hk-modal's own comment above. */
+.toc-report-modal {
+    max-width: 560px;
+    text-align: right;
+}
+
+.toc-report-modal h3 {
+    margin: 0 0 12px;
+    font-size: 1.1rem;
+}
+
+#toc-report-summary {
+    margin-bottom: 14px;
+    line-height: 1.7;
+    white-space: pre-line;
+}
+
+.toc-report-failed-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 8px;
+}
+
+#toc-report-failed-title {
+    font-weight: 600;
+    color: #a83232;
+}
+
+#toc-report-dismiss-all {
+    font-size: 0.8rem;
+    padding: 4px 10px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: var(--bg-sidebar);
+    color: var(--text-secondary);
+    cursor: pointer;
+    white-space: nowrap;
+}
+
+#toc-report-dismiss-all:hover {
+    background: var(--accent);
+    color: white;
+    border-color: var(--accent);
+}
+
+#toc-report-failed-list {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    max-height: 40vh;
+    overflow-y: auto;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+}
+
+.toc-report-failed-item {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 8px 10px;
+    border-bottom: 1px solid var(--border);
+}
+
+.toc-report-failed-item:last-child {
+    border-bottom: none;
+}
+
+.toc-report-failed-item-text {
+    flex: 1;
+    min-width: 0;
+}
+
+.toc-report-failed-item-title {
+    font-weight: 600;
+}
+
+.toc-report-failed-item-message {
+    font-size: 0.82rem;
+    color: var(--text-secondary);
+    margin-top: 2px;
+}
+
+.toc-report-dismiss-one {
+    flex-shrink: 0;
+    font-size: 0.75rem;
+    padding: 3px 8px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: none;
+    color: var(--text-secondary);
+    cursor: pointer;
+    white-space: nowrap;
+}
+
+.toc-report-dismiss-one:hover {
+    background: var(--accent);
+    color: white;
+    border-color: var(--accent);
+}
+
+#toc-report-hidden-note {
+    margin-top: 8px;
+    font-size: 0.8rem;
+    color: var(--text-secondary);
+}
+
+#toc-report-hidden-note button {
+    background: none;
+    border: none;
+    color: var(--accent);
+    cursor: pointer;
+    text-decoration: underline;
+    font-size: inherit;
+    padding: 0;
+}
+
+/* Header "❌ مسح الكل" reuses .ai-copy-btn's look (same font/border/
+   padding as نسخ / نسخ المقتطفات) — sits in the same .panel-header row
+   (see the .panel-header rule above, which already sets gap: 10px)
+   next to the × close button. */
+.ai-clear-all-btn {
+    display: inline-block;
+    margin-top: 0;
+}
+
+.ai-clear-all-btn:hover {
+    border-color: #c0392b;
+    color: #c0392b;
+}
+
+/* Icon-only collapse/expand toggle for #ai-settings-pane, sitting in the
+   same header row as ❌ مسح الكل / حذف المحدد. Deliberately compact
+   (no text label) since the header row is already tight with 2-3 other
+   buttons plus the × close button. */
+.ai-icon-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 26px;
+    height: 26px;
+    padding: 0;
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    background: var(--bg-secondary);
+    color: var(--text-secondary);
+    font-size: 0.85rem;
+    cursor: pointer;
+}
+
+.ai-icon-btn:hover {
+    border-color: var(--accent);
+    color: var(--text-primary);
+}
+
+/* #ai-settings-pane holds the four rows (agent/mode/top_k/scope) toggled
+   by #btn-ai-settings-collapse. Plain display:none — no slide animation —
+   matching how .hidden is used everywhere else in this panel (e.g.
+   #ai-scope-panel, .ai-history-body). */
+#ai-settings-pane.collapsed { display: none; }
+
+/* Multi-select checkbox in the question row, ahead of the arrow. Only
+   rendered for blocks that have a saved id (see renderSavedBlock) — same
+   condition ❌ مسح already uses — so it's never shown on a block that
+   couldn't be deleted this way anyway. Uses onclick stopPropagation (see
+   app.js) so checking it doesn't also expand/collapse the block. */
+.ai-history-select-checkbox {
+    flex-shrink: 0;
+    cursor: pointer;
+    accent-color: var(--accent);
+}
+
+.ai-input-area {
+    padding: 12px;
+    border-top: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+#ai-input {
+    width: 100%;
+    min-height: 60px;
+    padding: 10px 12px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    font-family: var(--font-body);
+    font-size: 0.95rem;
+    resize: vertical;
+}
+
+#btn-send-ai {
+    padding: 10px;
+    background: var(--accent);
+    color: white;
+    border: none;
+    border-radius: 8px;
+    font-family: var(--font-body);
+    font-size: 1rem;
+    cursor: pointer;
+}
+
+#btn-send-ai:hover {
+    background: var(--accent-hover);
+}
+
+/* ── Utilities ── */
+.hidden { display: none; }
+
+/* Scrollbar styling */
+::-webkit-scrollbar { width: 8px; }
+::-webkit-scrollbar-track { background: var(--bg-secondary); }
+::-webkit-scrollbar-thumb { background: var(--border); border-radius: 4px; }
+::-webkit-scrollbar-thumb:hover { background: var(--accent); }
+
+/* Responsive adjustments */
+@media (max-width: 900px) {
+    #sidebar { width: 260px; }
+    #reader { padding: 20px 30px; }
+    #ai-panel { width: 300px; }
+}
+
+/* ── Hadith knowledge graph overlay (بحث الحديث) ──
+   Reuses .ai-block-modal-overlay / .ai-block-modal as the base (same
+   centered-on-top-of-app pattern already used for AI history blocks),
+   sized larger than the old narrators-only modal since this now holds
+   five search modes, richer detail views (narrator dossiers with
+   teacher/student network bars, sanad chains, critic quotes), not just a
+   narrator bio card. Two layers (results / detail) swapped via .hidden,
+   each independently scrollable, exactly like the previous list/card
+   pattern this replaces. */
+.hk-overlay {
+    display: none;
+    z-index: 2100; /* above the AI block modal (2000), since this can be opened from anywhere */
+}
+
+.hk-overlay.show {
+    display: flex;
+}
+
+.hk-modal {
+    max-width: 820px;
+    width: 92vw;
+    display: flex;
+    flex-direction: column;
+    padding: 0;
+    max-height: 88vh;
+}
+
+/* Applied only while a tree/table entry is the one actually showing (see
+   renderHkDetailEntry in app.js) — the tree needs meaningfully more
+   width than any other page in this modal; height was already close to
+   sufficient, so it grows only a little by comparison. */
+.hk-modal.hk-modal-tree-mode {
+    max-width: 1180px;
+    max-height: 92vh;
+}
+
+/* Dorar (#dorar-overlay) and Eng (#eng-overlay) load their standalone
+   content via iframe rather than injected markup — same reasoning as
+   .hk-modal-tree-mode above (a size exception for one specific modal's
+   content), just via a different mechanism (iframe, not injected DOM). An
+   iframe has no intrinsic size, so it needs an explicit flex:1 to fill
+   whatever space its .hk-modal parent gives it, exactly like
+   #hk-results-pane/#qp-results-pane already do. */
+#dorar-frame, #eng-frame {
+    flex: 1;
+    width: 100%;
+    border: 0;
+}
+
+/* Dorar and Eng hold an iframe, not injected DOM — an iframe has no
+   intrinsic content height to derive from, so a flex column with only
+   max-height (the default .hk-modal rule) collapses to its content size
+   (just the header) instead of growing to fill it: max-height is a
+   ceiling, not a target, and flex:1 has nothing to grow against without
+   a real, definite height on the container. Every other .hk-modal user
+   (hk/qp search results) never hit this because their content is real
+   DOM that stretches the box on its own. Giving both an explicit height
+   alongside max-height fixes it for both modals. */
+.hk-modal.dorar-modal {
+    max-width: 1100px;
+    width: 94vw;
+    height: 88vh;
+    max-height: 88vh;
+}
+
+/* الترجمات (#eng-overlay) is sized close to eng.html's own standalone
+   layout (sidebar + reading pane, built for sustained reading) rather
+   than the default .hk-modal size meant for quick search results —
+   same "one modal needs more room" precedent as .hk-modal-tree-mode. */
+.hk-modal.eng-modal {
+    max-width: 1400px;
+    width: 96vw;
+    height: 94vh;
+    max-height: 94vh;
+}
+
+.hk-modal-header {
+    padding: 16px 20px 12px;
+    border-bottom: 1px solid var(--border);
+    background: var(--bg-secondary);
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+}
+
+.hk-modal-header h3 {
+    color: var(--accent);
+    font-size: 1.1rem;
+    padding-left: 30px; /* reserve room so long titles don't run under the close button */
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    flex: 1;
+}
+
+/* .ai-block-modal-close defaults to right:12px, which in this RTL modal is
+   exactly where the title text starts — move it to the opposite (left)
+   side just for this modal, same fix as the panel it replaces. */
+.hk-modal-header .ai-block-modal-close {
+    right: auto;
+    left: 12px;
+}
+
+/* Hadith's own tashkeel toggle — same visual convention as Shamela's real
+   #btn-tashkeel (.controls button) and Quran Pedia's #qp-btn-tashkeel,
+   reused here since this button also lives outside .controls. Sits between
+   the h3 (flex:1, so it fills the remaining space on the right in RTL) and
+   the absolutely-positioned × close button, landing it top-left as asked —
+   same row as the mode tabs' active label, on the opposite side. */
+#hk-btn-tashkeel {
+    padding: 6px 14px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: var(--bg-reader);
+    color: var(--text-primary);
+    font-family: var(--font-body);
+    font-size: 0.85rem;
+    cursor: pointer;
+    transition: all 0.2s;
+    margin-inline-end: 30px; /* clears the absolutely-positioned × close button */
+}
+#hk-btn-tashkeel:hover { background: var(--accent); color: #fff; border-color: var(--accent); }
+#hk-btn-tashkeel.active-toggle { background: var(--accent); color: #fff; border-color: var(--accent); }
+
+#hk-results-pane,
+#hk-detail-pane {
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    flex: 1;
+}
+
+/* An ID selector always beats a class selector regardless of source
+   order, so plain .hidden on these IDs would lose to the display:flex
+   rule above — kept as an explicit ID+class combinator, same fix already
+   proven necessary in the panel this replaces. */
+#hk-results-pane.hidden,
+#hk-detail-pane.hidden {
+    display: none;
+}
+
+.hk-mode-tabs {
+    display: flex;
+    gap: 6px;
+    padding: 12px 20px 0;
+    flex-shrink: 0;
+    flex-wrap: wrap;
+}
+
+.hk-mode-tab {
+    padding: 6px 14px;
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    background: var(--bg-reader);
+    color: var(--text-secondary);
+    font-family: var(--font-body);
+    font-size: 0.85rem;
+    cursor: pointer;
+}
+
+.hk-mode-tab:hover {
+    border-color: var(--accent);
+}
+
+.hk-mode-tab.active {
+    background: var(--accent);
+    color: #fff;
+    border-color: var(--accent);
+}
+
+.hk-search-box {
+    flex-shrink: 0;
+    padding-top: 10px;
+    /* Overrides .toc-search-box's own --bg-secondary (shared base class)
+       with the lighter filter-row tone used throughout this modal. */
+    background: var(--bg-sidebar);
+}
+
+.hk-filters {
+    display: flex;
+    align-items: center;
+    gap: 16px;
+    flex-wrap: wrap;
+    padding: 0 20px 8px;
+    font-size: 0.82rem;
+    color: var(--text-secondary);
+    background: var(--bg-sidebar);
+    flex-shrink: 0;
+}
+
+.hk-filters label {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    cursor: pointer;
+}
+
+.hk-filters select {
+    font-family: var(--font-body);
+    font-size: 0.82rem;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: var(--bg-reader);
+    color: var(--text-primary);
+    padding: 3px 6px;
+}
+
+#hk-search-input {
+    width: 100%;
+    padding: 9px 28px 9px 12px;
+    font-size: 0.95rem;
+    border: 1.5px solid var(--border);
+    border-radius: 7px;
+    font-family: var(--font-body);
+    background: var(--bg-reader);
+    color: var(--text-primary);
+    box-sizing: border-box;
+}
+
+#hk-search-input:focus {
+    outline: none;
+    border-color: var(--accent);
+}
+
+#hk-results-summary {
+    flex-shrink: 0;
+    padding: 10px 20px 4px;
+}
+
+.hk-results-list {
+    flex: 1;
+    overflow-y: auto;
+    padding: 4px 20px 16px;
+}
+
+.hk-result-card.hk-focus {
+    background: rgba(46, 125, 50, 0.12);
+    outline: 2px solid #2e7d32;
+    outline-offset: -2px;
+}
+.hk-result-card {
+    cursor: pointer;
+}
+
+.hk-preview {
+    line-height: 1.7;
+    margin: 4px 0;
+}
+
+.hk-subline {
+    margin: 2px 0;
+}
+
+.hk-badges {
+    display: flex;
+    gap: 6px;
+    flex-wrap: wrap;
+    margin: 4px 0;
+}
+
+.hk-badge {
+    font-size: 0.72rem;
+    padding: 2px 9px;
+    border-radius: 999px;
+    background: var(--bg-secondary);
+    color: var(--text-secondary);
+    white-space: nowrap;
+}
+
+.hk-badge-sahih {
+    background: rgba(46, 160, 67, 0.15);
+    color: #2ea043;
+}
+
+.hk-badge-hasan {
+    background: rgba(210, 153, 34, 0.15);
+    color: #d29922;
+}
+
+.hk-badge-daif {
+    background: rgba(219, 80, 74, 0.15);
+    color: #db504a;
+}
+
+.hk-badge-muted {
+    background: var(--bg-secondary);
+    color: var(--text-secondary);
+}
+
+/* ── Detail layer ── */
+
+.hk-detail-nav {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 10px 20px;
+    background: var(--bg-secondary);
+    border-bottom: 1px solid var(--border);
+    flex-shrink: 0;
+}
+
+.hk-results-btn {
+    padding: 5px 12px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: var(--bg-reader);
+    color: var(--text-primary);
+    font-family: var(--font-body);
+    font-size: 0.82rem;
+    cursor: pointer;
+}
+
+.hk-results-btn:hover {
+    border-color: var(--accent);
+}
+
+#hk-detail-body {
+    flex: 1;
+    overflow-y: auto;
+    padding: 18px 20px;
+}
+
+.hk-detail-header {
+    font-size: 1.05rem;
+    font-weight: 700;
+    color: var(--accent);
+    margin-bottom: 8px;
+}
+
+.hk-detail-muted {
+    color: var(--text-secondary);
+    font-size: 0.85rem;
+}
+
+.hk-bio-row,
+.hk-stats-row {
+    font-size: 0.85rem;
+    color: var(--text-secondary);
+    margin-bottom: 10px;
+}
+
+.hk-nass {
+    font-size: 1rem;
+    line-height: 1.9;
+    margin: 10px 0;
+    padding: 12px 14px;
+    background: var(--bg-secondary);
+    border-radius: 8px;
+}
+
+.hk-taraf {
+    border-right: 3px solid var(--accent);
+    font-weight: 600;
+}
+
+.hk-load-more-btn {
+    display: block;
+    width: 100%;
+    margin-top: 12px;
+    padding: 9px;
+    border: 1px dashed var(--border);
+    border-radius: 8px;
+    background: var(--bg-reader);
+    color: var(--accent);
+    font-family: var(--font-body);
+    font-size: 0.85rem;
+    cursor: pointer;
+}
+
+.hk-load-more-btn:hover {
+    border-color: var(--accent);
+    background: var(--bg-secondary);
+}
+
+.hk-load-more-btn:disabled {
+    opacity: 0.6;
+    cursor: default;
+}
+
+.hk-section-heading {
+    font-size: 0.9rem;
+    font-weight: 700;
+    color: var(--accent);
+    margin: 16px 0 8px;
+}
+
+.hk-section-link {
+    margin: 8px 0;
+}
+
+.hk-link {
+    color: var(--accent);
+    text-decoration: none;
+    cursor: pointer;
+}
+
+.hk-link:hover {
+    text-decoration: underline;
+}
+
+.hk-link-block {
+    display: block;
+    color: var(--text-primary);
+    text-decoration: none;
+    cursor: pointer;
+    margin-top: 4px;
+    line-height: 1.6;
+}
+
+.hk-link-block:hover {
+    color: var(--accent);
+}
+
+/* Sanad chains */
+
+.hk-sanads {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+}
+
+.hk-sanad-row {
+    padding: 10px 12px;
+    background: var(--bg-secondary);
+    border-radius: 8px;
+}
+
+.hk-chain {
+    margin-top: 6px;
+    line-height: 2;
+    font-size: 0.88rem;
+}
+
+.hk-chain-arrow {
+    color: var(--text-secondary);
+}
+
+.hk-chain-node {
+    font-weight: 600;
+}
+
+.hk-chain-node-wrap {
+    display: inline-flex;
+    flex-direction: column;
+    align-items: center;
+    vertical-align: top;
+}
+
+.hk-chain-node-top {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+}
+
+.hk-chain-node-sub {
+    font-size: 0.68rem;
+    color: var(--text-secondary);
+}
+
+.hk-chain-flag {
+    font-size: 0.7rem;
+    font-weight: 700;
+    color: var(--accent);
+    border: 1px solid var(--accent);
+    border-radius: 3px;
+    padding: 0 3px;
+    margin-inline-start: 2px;
+}
+
+.hk-hukm-sentence {
+    font-size: 0.82rem;
+    color: var(--text-secondary);
+    line-height: 1.6;
+    margin: 4px 0 8px;
+}
+
+.hk-chain-break {
+    color: var(--text-secondary);
+    border: 1px dashed var(--border);
+    border-radius: 4px;
+    padding: 0 5px;
+}
+
+/* Narrator dossier: teacher/student network bars */
+
+.hk-network-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 16px;
+    margin-top: 8px;
+}
+
+@media (max-width: 640px) {
+    .hk-network-grid { grid-template-columns: 1fr; }
+}
+
+.hk-bar-row {
+    margin-bottom: 8px;
+}
+
+.hk-bar-label {
+    display: flex;
+    justify-content: space-between;
+    font-size: 0.82rem;
+    margin-bottom: 3px;
+}
+
+.hk-bar-track {
+    height: 6px;
+    background: var(--bg-secondary);
+    border-radius: 3px;
+    overflow: hidden;
+}
+
+.hk-bar-fill {
+    height: 100%;
+    background: var(--accent);
+    border-radius: 3px;
+}
+
+/* Critic quotes */
+
+.hk-aqwal-list {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+}
+
+.hk-aqwal-quote {
+    padding-right: 12px;
+    border-right: 2px solid var(--accent);
+    font-size: 0.9rem;
+    line-height: 1.7;
+}
+
+/* Result-card-like list used inside detail views (group narrations, book
+   hadith listings, topic children) — narrower variant of .search-result-item */
+
+.hk-narrations-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+/* ── Isnad tree widget (شجرة الإسناد) — hk-tree.js ──
+   Ported from the standalone tree_test.html harness once the layout/
+   interaction design was finalized there. Variable names below map
+   directly onto the tokens already defined at the top of this file. */
+
+.hk-tree-widget-container {
+    overflow-y: scroll;   /* permanently-reserved gutter — see hk-tree.js docstring */
+    overflow-x: hidden;
+    max-height: 78vh;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: var(--bg-reader);
+    padding: 10px;
+    min-height: 200px;
+}
+
+.hk-tree-trigger-btn {
+    display: block;
+    width: 100%;
+    margin-top: 14px;
+    padding: 9px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: var(--bg-secondary);
+    color: var(--accent);
+    font-family: var(--font-body);
+    font-size: 0.9rem;
+    cursor: pointer;
+}
+.hk-tree-trigger-btn:hover { border-color: var(--accent); }
+
+.hk-tree-toolbar {
+    display: flex;
+    gap: 10px;
+    align-items: center;
+    margin-bottom: 10px;
+    flex-wrap: wrap;
+}
+.hk-tree-view-toggle {
+    display: flex;
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    overflow: hidden;
+}
+.hk-tree-view-toggle button {
+    padding: 6px 14px;
+    border: none;
+    background: var(--bg-reader);
+    color: var(--text-secondary);
+    font-family: var(--font-body);
+    font-size: 0.85rem;
+    cursor: pointer;
+}
+.hk-tree-view-toggle button.active {
+    background: var(--accent);
+    color: #fff;
+}
+.hk-tree-sahabi-filter {
+    padding: 6px 10px;
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    font-family: var(--font-body);
+    font-size: 0.85rem;
+    background: var(--bg-reader);
+    color: var(--text-primary);
+}
+
+.hk-tree-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 0.85rem;
+}
+.hk-tree-table th {
+    text-align: right;
+    padding: 8px 10px;
+    color: var(--text-secondary);
+    border-bottom: 1px solid var(--border);
+    cursor: pointer;
+    user-select: none;
+    white-space: nowrap;
+}
+.hk-tree-table th:hover { color: var(--accent); }
+.hk-tree-table td {
+    padding: 7px 10px;
+    border-bottom: 1px solid var(--border);
+}
+
+.hk-tree-empty { padding: 40px; text-align: center; color: var(--text-secondary); }
+
+.hk-tree-node rect {
+    fill: var(--bg-secondary);
+    stroke: var(--border);
+    stroke-width: 1.5;
+}
+.hk-tree-node text {
+    font-size: 12px;
+    fill: var(--text-primary);
+    font-family: var(--font-body);
+    pointer-events: none;
+}
+.hk-tree-node-prophet rect { fill: #e9dfc8; stroke: var(--accent); stroke-width: 2; }
+.hk-tree-node-sahabi rect { fill: #ded4b8; }
+.hk-tree-node-break rect { stroke-dasharray: 4 3; stroke: #c0574f; }
+.hk-tree-node-madar rect { stroke: #cf9b2e; stroke-width: 2.5; }
+.hk-tree-node-madar text { font-weight: 700; }
+.hk-tree-madar-label { font-size: 11px; fill: #a97d1f; font-weight: 700; }
+
+.hk-tree-node:focus rect,
+.hk-tree-node:hover rect { stroke: var(--accent); stroke-width: 2; }
+
+/* Active-path highlight uses blue, deliberately distinct from the
+   madar's permanent gold border. */
+.hk-tree-edge-hover { stroke: var(--accent) !important; stroke-opacity: 0.7 !important; }
+.hk-tree-edge-active { stroke: #2563eb !important; stroke-opacity: 0.95 !important; }
+.hk-tree-edge-dim { stroke-opacity: 0.08 !important; }
+
+.hk-tree-node-dim { opacity: 0.25; }
+.hk-tree-node-onpath rect { stroke: #2563eb; stroke-width: 2.5; }
+
+.hk-tree-open-link {
+    font-size: 13px;
+    fill: var(--accent);
+    cursor: pointer;
+    pointer-events: auto;
+}
+.hk-tree-open-link:hover { fill: #2563eb; }
+rect[data-hk-open] { cursor: pointer; pointer-events: auto; }
+
+/* ── Categories curtain (التصنيفات) ──
+   NOT a modal — no .ai-block-modal-overlay backdrop, no centering. A
+   fixed-position drawer docked to the sidebar's right edge, overlaying
+   part of #reader when open (slides in via transform, does not reflow
+   #sidebar or #reader). Positioned to exactly cover the same vertical
+   span as #sidebar (top: 56px, matching #main-layout's own offset below
+   the fixed #top-bar; bottom: 0). z-index sits below the hk/qp modal
+   overlays (2000/2100) so opening either of those visually covers an
+   open curtain via their own backdrop — the curtain does nothing special
+   for that itself, it's just z-index ordering. */
+#cat-curtain {
+    position: fixed;
+    top: 56px;
+    right: 0;
+    bottom: 0;
+    width: 320px; /* JS sets this to #sidebar's current width at open time */
+    background: var(--bg-sidebar);
+    border-left: 2px solid var(--border);
+    box-shadow: -4px 0 16px rgba(0,0,0,0.12);
+    z-index: 1500;
+    display: flex;
+    flex-direction: row;
+    transform: translateX(100%); /* folded away, off-screen to the right */
+    transition: transform 0.25s ease;
+}
+
+#cat-curtain.open {
+    transform: translateX(0);
+}
+
+/* Resize handle on the curtain's LEFT edge (it overlays leftward over the
+   reader, so dragging left/right from here grows/shrinks it into the
+   reader area) — same drag mechanics as #layout-splitter, and now
+   structured the same way too: an in-flow flex sibling occupying its own
+   6px strip, NOT absolutely positioned over #cat-curtain-inner's own
+   content. It used to be absolute+overlaid, which placed its widened
+   hit-area directly on top of #cat-list-pane's native scrollbar (RTL
+   scrollbars render flush with the left edge, i.e. exactly where the
+   handle sat), silently swallowing mouse drags meant for the scrollbar
+   thumb. As a real flex sibling, its own box no longer overlaps the
+   scrollable content's box at all.
+
+   IMPORTANT — this document is dir="rtl", so in a flex-direction:row
+   container the main axis runs right-to-left: the FIRST DOM child lands
+   at the container's right edge, the LAST DOM child lands at its left
+   edge. This handle must render at #cat-curtain's LEFT edge (facing the
+   reader), so in index.html it must come AFTER #cat-curtain-inner in
+   source order, not before — putting it first silently docks it at the
+   right edge instead (against the fixed viewport edge, functionally
+   dead) while the layout still looks fine at a glance. */
+#cat-resize-handle {
+    flex: 0 0 6px;
+    width: 6px;
+    cursor: col-resize;
+    background: transparent;
+    position: relative;
+    z-index: 1;
+}
+
+#cat-resize-handle::after {
+    content: '';
+    position: absolute;
+    top: 0; bottom: 0;
+    right: -3px; left: -3px; /* widen the hit-area without widening the visible bar */
+}
+
+#cat-resize-handle:hover,
+#cat-resize-handle.dragging {
+    background: var(--accent);
+}
+
+/* Holds everything that used to be #cat-curtain's direct children
+   (header + list pane) now that #cat-curtain itself is a row containing
+   the resize handle as a sibling. */
+#cat-curtain-inner {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+}
+
+.cat-curtain-header {
+    padding: 16px 20px;
+    background: var(--bg-secondary);
+    border-bottom: 1px solid var(--border);
+    flex-shrink: 0;
+}
+
+.cat-curtain-header h3 {
+    font-size: 1.1rem;
+    color: var(--accent);
+}
+
+/* .ai-block-modal-close is normally position:absolute (anchored to the
+   modal's own box) -- .cat-curtain-header is already a flex row with
+   space-between (inherited from .panel-header), so the close button just
+   needs to sit in normal flow here instead. */
+.cat-curtain-header .ai-block-modal-close {
+    position: static;
+}
+
+#cat-list-pane {
+    flex: 1;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+}
+
+.cat-search-box {
+    flex-shrink: 0;
+}
+
+#cat-search-input {
+    width: 100%;
+    padding: 9px 28px 9px 12px;
+    font-size: 0.95rem;
+    border: 1.5px solid var(--border);
+    border-radius: 7px;
+    font-family: var(--font-body);
+    background: var(--bg-reader);
+    color: var(--text-primary);
+}
+
+#cat-search-input:focus {
+    outline: none;
+    border-color: var(--accent);
+}
+
+#cat-search-input::placeholder {
+    font-family: var(--font-body);
+    color: var(--text-secondary);
+    opacity: 0.75;
+}
+
+#cat-tree {
+    flex: 1;
+    overflow-y: auto;
+    padding: 12px 8px;
+}
+
+/* ── Sidebar header: curtain toggle icon ──
+   Sits as its own line directly above the فهرس الكتب label (per the
+   provided layout mock), NOT inline with it — .sidebar-header's existing
+   children stack as normal block flow, so this just needs to come first
+   in source order (already true in index.html) and be block-level. */
+.cat-toggle-icon {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: none;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    width: 28px;
+    height: 22px;
+    line-height: 1;
+    font-size: 0.95rem;
+    color: var(--accent);
+    cursor: pointer;
+    margin-bottom: 6px;
+    transition: transform 0.25s ease, background 0.15s;
+}
+
+.cat-toggle-icon:hover {
+    background: var(--bg-reader);
+}
+
+/* #btn-cat-toggle's icon: a small "panel" glyph (outer box + inner
+   divider) rather than a chevron, so it's visually distinct from
+   #btn-sidebar-collapse sitting right beside it -- same idea (a
+   panel/drawer), different scope (categories sub-panel vs. whole
+   sidebar). No fill, just stroke, to match the button's plain white
+   background rather than reading as a grey/shaded patch. Drawn in its
+   RTL-correct orientation (divider nearer the right edge); .open's
+   existing scaleX(-1) mirrors it the same way it already mirrors the
+   chevron, so no separate flip logic is needed here. */
+.cat-toggle-svg {
+    stroke: currentColor;
+    stroke-width: 2;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+    fill: none;
+    display: block;
+}
+
+/* Flips direction when the curtain is open — same class-swap idiom as
+   .volume-group-arrow.expanded elsewhere in this file. */
+.cat-toggle-icon.open {
+    transform: scaleX(-1);
+}
+
+/* ── Categories curtain tree ──
+   Self-contained renderer, separate from #book-tree entirely (own DOM,
+   own classes) -- smaller font throughout per spec, to visually
+   distinguish this pane and fit more content in a narrower drawer. */
+#cat-tree {
+    font-size: 0.85rem;
+}
+
+/* The rule above only sets an INHERITED font-size on #cat-tree itself.
+   #book-tree's shared node markup (.tree-label, .tree-heading, etc.) has
+   its own explicit font-size declared directly on those elements
+   elsewhere in this file -- and a direct declaration on an element
+   always wins over an inherited value from an ancestor, regardless of
+   selector specificity. That's why #cat-tree's smaller font never
+   actually showed up: inheritance never got a chance to apply. These
+   overrides target the reused node classes specifically, scoped to
+   #cat-tree, so they win as direct (not inherited) rules here too. */
+#cat-tree .tree-label,
+#cat-tree .tree-heading,
+#cat-tree .volume-group-title {
+    font-size: 0.85rem;
+}
+#cat-tree .tree-heading.level-3 { font-size: 0.79rem; }
+#cat-tree .tree-heading.level-4 { font-size: 0.76rem; }
+#cat-tree .tree-heading.level-5 { font-size: 0.73rem; }
+#cat-tree .tree-heading.level-6 { font-size: 0.71rem; }
+
+#cat-focus-breadcrumb {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 8px 10px;
+    background: var(--bg-secondary);
+    border-bottom: 1px solid var(--border);
+    font-size: 0.78rem;
+}
+
+/* Same ID-vs-.hidden specificity issue as #focus-breadcrumb (see its own
+   comment above) -- needed here too or toggling .hidden from JS has no
+   visible effect. */
+#cat-focus-breadcrumb.hidden {
+    display: none;
+}
+
+#cat-focus-breadcrumb-back {
+    color: var(--accent);
+    cursor: pointer;
+    font-weight: 600;
+}
+
+#cat-focus-breadcrumb-back:hover {
+    text-decoration: underline;
+}
+
+#cat-focus-breadcrumb-title {
+    color: var(--text-primary);
+    font-weight: 600;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.cat-group {
+    margin-bottom: 2px;
+}
+
+.cat-group.hidden {
+    display: none;
+}
+
+.cat-group-header {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 8px;
+    border-radius: 5px;
+    cursor: pointer;
+    transition: background 0.15s;
+}
+
+.cat-group-header:hover {
+    background: var(--bg-reader);
+}
+
+.cat-group-arrow {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 14px;
+    font-size: 0.75rem;
+    color: var(--text-secondary);
+    flex-shrink: 0;
+}
+
+.cat-group-label {
+    flex: 1;
+    color: var(--accent);
+    font-weight: 700;
+}
+
+.cat-group-count {
+    font-size: 0.75rem;
+    color: var(--text-secondary);
+}
+
+.cat-group-children {
+    padding-right: 14px;
+}
+
+.cat-group-children.hidden {
+    display: none;
+}
+
+/* .tree-node / .volume-group inside the curtain are createTreeNode's own
+   real output (nested TOC headings, focus icon) -- reused as-is per the
+   design decision, except the has_db / embeddings indicator icons, which
+   createTreeNode always renders regardless of the falsy values passed in.
+   Hidden here rather than skipped in JS, scoped to #cat-tree only so the
+   main #book-tree is completely unaffected. */
+#cat-tree .db-indicator,
+#cat-tree .embed-indicator,
+#cat-tree .pdf-indicator {
+    display: none;
+}
+
+.cat-author-divider {
+    height: 1px;
+    background: var(--border);
+    margin: 12px 8px;
+}
+
+/* ── Job-progress toast ──
+   One shared, non-blocking message for the long library jobs (see #job-toast
+   in index.html / showJobToast() in app.js). position: fixed, so it takes no
+   space in the layout and can never push the top bar around. */
+#job-toast {
+    position: fixed;
+    /* Fallback only: positionJobToast() in app.js overrides top/left/max-width
+       so the toast sits just below the top bar, centered over #reader. */
+    top: 68px;
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 1900; /* above the side drawers (up to 1732), below the modals (2000+) */
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    max-width: 90vw;
+    padding: 10px 16px;
+    /* Accent-tinted so it stands out from the cream reader background. */
+    background: #f2e3b8;
+    background: color-mix(in srgb, var(--accent) 22%, var(--bg-reader));
+    color: var(--text-primary);
+    border: 1px solid var(--accent);
+    border-radius: 8px;
+    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.22);
+    font-family: var(--font-body);
+    font-size: 0.9rem;
+}
+
+#job-toast.hidden { display: none; }
+
+/* The shared .spinner is white-on-accent; recolor it for the light toast. */
+#job-toast .spinner {
+    flex: none;
+    margin: 0;
+    border-color: rgba(139, 105, 20, 0.28);
+    border-top-color: var(--accent);
+}
+
+#job-toast-text { overflow-wrap: anywhere; }
+
+#job-toast button {
+    flex: none;
+    padding: 4px 12px;
+    border: 1px solid var(--accent);
+    border-radius: 6px;
+    background: var(--bg-reader);
+    color: var(--text-primary);
+    font-family: var(--font-body);
+    font-size: 0.85rem;
+    cursor: pointer;
+}
+#job-toast button:hover {
+    background: var(--accent);
+    color: white;
+    border-color: var(--accent);
+}
+#job-toast button:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+}
+#job-toast button:disabled:hover {
+    background: var(--bg-reader);
+    color: var(--text-primary);
+    border-color: var(--accent);
+}
+
+/* ── Search-box history dropdown (search-history.js) ── */
+.sh-dropdown {
+    position: fixed;
+    z-index: 90000;
+    box-sizing: border-box;
+    max-height: 240px;
+    overflow-y: auto;
+    background: var(--bg-reader);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    box-shadow: 0 4px 14px var(--shadow);
+    font-family: var(--font-body);
+}
+.sh-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 4px 10px;
+    cursor: pointer;
+    color: var(--text-primary);
+}
+.sh-item:hover {
+    background: var(--bg-secondary);
+}
+.sh-term {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+.sh-del {
+    flex: none;
+    border: none;
+    background: transparent;
+    color: var(--text-secondary);
+    cursor: pointer;
+    font-size: 18px;
+    line-height: 1;
+    padding: 0 5px;
+    border-radius: 3px;
+}
+.sh-del:hover {
+    color: #b3261e;
+    background: var(--shadow);
+}
+
+/* ── OCR curtain (المقالات والكتب الممسوحة) ──
+   Modelled on #cat-curtain above: a fixed drawer docked to the right edge under #top-bar, folded away with
+   translateX, with its own resize handle (left edge) and its own width. Only one of #cat-curtain / #ocr-curtain
+   is ever open (app.js closes the other), so sharing z-index 1500 is safe; the hk/qp modal overlays
+   (2000/2100) still cover it. */
+#ocr-curtain {
+    position: fixed;
+    top: 56px;
+    right: 0;
+    bottom: 0;
+    width: 320px; /* JS restores the saved width, else #sidebar's width */
+    background: var(--bg-sidebar);
+    border-left: 2px solid var(--border);
+    box-shadow: -4px 0 16px rgba(0,0,0,0.12);
+    z-index: 1500;
+    display: flex;
+    flex-direction: row;
+    transform: translateX(100%);
+    visibility: hidden;                 /* not focusable / clickable while folded away */
+    transition: transform 0.25s ease, visibility 0s linear 0.25s;
+}
+#ocr-curtain.open {
+    transform: translateX(0);
+    visibility: visible;
+    transition: transform 0.25s ease, visibility 0s;
+}
+#ocr-resize-handle {
+    flex: 0 0 6px;
+    width: 6px;
+    cursor: col-resize;
+    background: transparent;
+    position: relative;
+    z-index: 1;
+}
+#ocr-resize-handle::after {
+    content: '';
+    position: absolute;
+    top: 0; bottom: 0;
+    right: -3px; left: -3px;
+}
+#ocr-resize-handle:hover,
+#ocr-resize-handle.dragging { background: var(--accent); }
+
+#ocr-curtain-inner {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+}
+.ocr-curtain-header h3 { font-size: 1.1rem; color: var(--accent); }
+.ocr-curtain-header .ai-block-modal-close { position: static; }
+
+#ocr-search-input {
+    width: 100%;
+    padding: 9px 28px 9px 12px;
+    font-size: 0.95rem;
+    border: 1.5px solid var(--border);
+    border-radius: 7px;
+    font-family: var(--font-body);
+    background: var(--bg-reader);
+    color: var(--text-primary);
+}
+#ocr-search-input:focus { outline: none; border-color: var(--accent); }
+#ocr-search-input::placeholder { font-family: var(--font-body); color: var(--text-secondary); opacity: 0.75; }
+
+#ocr-scroll {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 8px 8px 12px;
+}
+.ocr-section-title {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin: 4px 0 6px;
+    padding: 0 8px;
+    font-size: 0.95rem;
+    font-weight: 700;
+    color: var(--accent);
+}
+.ocr-count { font-size: 0.75rem; font-weight: 400; color: var(--text-secondary); }
+.ocr-separator { height: 1px; background: var(--border); margin: 12px 8px; }
+.ocr-empty, .ocr-msg {
+    padding: 8px 12px;
+    font-size: 0.85rem;
+    color: var(--text-secondary);
+}
+.ocr-msg button {
+    margin-inline-start: 8px;
+    padding: 2px 8px;
+    font-family: inherit;
+    font-size: 0.8rem;
+    border: 1px solid var(--border);
+    border-radius: 5px;
+    background: var(--bg-reader);
+    color: var(--accent);
+    cursor: pointer;
+}
+
+/* Articles: one flat list. Books: author groups reuse the .cat-group* look from the categories curtain. */
+.ocr-article, .ocr-book-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 8px;
+    border-radius: 5px;
+    cursor: pointer;
+    transition: background 0.15s;
+}
+.ocr-article:hover, .ocr-book-row:hover { background: var(--bg-reader); }
+.ocr-article:focus-visible, .ocr-book-row:focus-visible, .ocr-toc-item:focus-visible,
+.cat-group-header:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.ocr-article-title, .ocr-book-title {
+    flex: 1;
+    min-width: 0;
+    font-size: 0.92rem;
+    color: var(--text-primary);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+.ocr-article-author { font-size: 0.75rem; color: var(--text-secondary); white-space: nowrap; }
+.ocr-pages { font-size: 0.72rem; color: var(--text-secondary); white-space: nowrap; }
+.ocr-book-arrow {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 14px;
+    font-size: 0.75rem;
+    color: var(--text-secondary);
+    flex-shrink: 0;
+}
+.ocr-open-btn {
+    flex-shrink: 0;
+    padding: 0 6px;
+    font-size: 0.8rem;
+    line-height: 20px;
+    border: 1px solid var(--border);
+    border-radius: 5px;
+    background: none;
+    color: var(--accent);
+    cursor: pointer;
+}
+.ocr-open-btn:hover { background: var(--bg-reader); }
+.ocr-missing .ocr-book-title, .ocr-missing.ocr-article .ocr-article-title { opacity: 0.6; }
+.ocr-toc { padding-inline-start: 18px; }
+.ocr-toc.hidden { display: none; }
+.ocr-toc-item {
+    display: flex;
+    align-items: baseline;
+    gap: 6px;
+    padding: 3px 8px;
+    border-radius: 4px;
+    cursor: pointer;
+    font-size: 0.85rem;
+    color: var(--text-primary);
+}
+.ocr-toc-item:hover { background: var(--bg-reader); }
+.ocr-toc-text { flex: 1; min-width: 0; }
+.ocr-toc-page { font-size: 0.72rem; color: var(--text-secondary); white-space: nowrap; }
+.ocr-status {
+    flex-shrink: 0;
+    padding: 6px 12px;
+    font-size: 0.8rem;
+    color: var(--text-secondary);
+    background: var(--bg-secondary);
+    border-top: 1px solid var(--border);
+}
+.ocr-status.hidden { display: none; }
+
+/* Trigger button: placed by alignWithCatToggle() in app.js, in the same header row as the two other toggles. */
+#btn-ocr-toggle {
+    position: absolute;
+    z-index: 15;
+}
+.ocr-toggle-icon.open {
+    transform: none;                    /* .cat-toggle-icon.open mirrors its glyph; this one just lights up */
+    background: var(--accent);
+    color: var(--bg-reader);
+}
+
+@media (prefers-reduced-motion: reduce) {
+    #ocr-curtain, #ocr-curtain.open { transition: none; }
+}
+
+/* ══════════════════════════════════════════════════════════════
+   SCANNED-DOCUMENT READER (Step 4) — BEGIN
+   #scanned-view fills #reader while the active tab is a scanned PDF
+   (tab.type === 'scanned'; see setupScannedReader in app.js). The PDF takes
+   the full reader width; #scanned-text-panel (machine-extracted OCR text) is
+   an optional side column, off by default. The viewer itself is
+   PdfPane.create() from pdf-viewer.js -- these rules mirror #pdf-pane-*'s.
+   ══════════════════════════════════════════════════════════════ */
+/* #reader normally scrolls and pads its own content; with a scanned tab the
+   viewer owns the scrolling, so the reader becomes a plain full-bleed frame. */
+#reader.reader-scanned {
+    padding: 0;
+    overflow: hidden;
+}
+
+#scanned-view {
+    position: absolute;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    left: 0;
+    display: flex;
+    flex-direction: column;
+    background: var(--bg-reader);
+}
+#scanned-view.hidden { display: none; }       /* ID-styled display:flex beats .hidden, same as #pdf-pane.hidden */
+
+#scanned-toolbar {
+    flex: 0 0 auto;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px 14px;
+    padding: 6px 14px;
+    /* keep the far-end toggles clear of the fixed left rail (mailbox/chat icons, side-drawers) */
+    padding-inline-end: 64px;
+    background: var(--bg-secondary);
+    border-bottom: 1px solid var(--border);
+    font-size: 0.85rem;
+    color: var(--text-secondary);
+}
+.scanned-page-label {
+    font-weight: bold;
+    color: var(--text-primary);
+    min-width: 8em;
+    white-space: nowrap;
+}
+.scanned-tool-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+}
+.scanned-flash {
+    font-size: 0.8rem;
+    color: #7a4b00;
+    background: #fff3d6;
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    padding: 2px 8px;
+}
+.scanned-flash.hidden { display: none; }
+.scanned-toggles { margin-inline-start: auto; }      /* pushes the two toggles to the far end of the row */
+.scanned-zoom-label {
+    min-width: 3.2em;
+    text-align: center;
+    font-variant-numeric: tabular-nums;
+}
+#scanned-toolbar button,
+#scanned-toolbar select,
+#scanned-toolbar input {
+    font-family: inherit;
+    font-size: 0.85rem;
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    background: var(--bg-reader);
+    color: var(--text-primary);
+    padding: 3px 9px;
+}
+#scanned-toolbar button { cursor: pointer; }
+#scanned-toolbar button:hover:not(:disabled) { border-color: var(--accent); }
+#scanned-toolbar button.active-toggle {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: #fff;
+}
+#scanned-toolbar button:disabled { opacity: 0.45; cursor: default; }
+#scanned-jump-input { width: 84px; text-align: center; }
+#scanned-jump-btn { background: var(--accent); border-color: var(--accent); color: #fff; }
+
+#scanned-body {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: row;       /* RTL: the viewer is on the right, the optional text panel to its left */
+    position: relative;
+}
+
+/* The scrollable frame (owns both scrollbars) and its inner wrapper -- see
+   #pdf-pane-viewer / #pdf-pane-content for why the grab cursor lives on the
+   wrapper, not the frame. The wrapper is as wide as its widest page (a zoomed
+   page is wider than the frame) and at least as wide as the frame, with the
+   pages centred inside it. */
+#scanned-viewer {
+    flex: 1;
+    min-width: 0;
+    overflow: auto;
+    padding: 14px 0;
+    outline: none;
+}
+#scanned-viewer-content {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    width: max-content;
+    min-width: 100%;
+    gap: 12px;
+    cursor: grab;
+}
+#scanned-viewer-content.pdf-pane-grabbing { cursor: grabbing; }
+
+/* Search-word highlights (pdf-viewer.js drawHighlights): boxes are
+   percentage-positioned inside the page placeholder, so they follow any zoom. */
+.pdf-hl-layer {
+    position: absolute;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    left: 0;
+    pointer-events: none;
+}
+.pdf-hl-box {
+    position: absolute;
+    background: rgba(255, 214, 0, 0.38);
+    mix-blend-mode: multiply;
+    border-radius: 2px;
+}
+.pdf-hl-hidden .pdf-hl-layer { display: none; }
+
+/* Optional machine-extracted text column. */
+#scanned-text-panel {
+    flex: 0 0 auto;
+    width: 340px;
+    max-width: 45%;
+    display: flex;
+    flex-direction: column;
+    border-right: 1px solid var(--border);   /* its edge facing the viewer (viewer is on its right in RTL) */
+    background: var(--bg-reader);
+}
+#scanned-text-panel.hidden { display: none; }
+.scanned-text-notice {
+    flex: 0 0 auto;
+    padding: 6px 12px;
+    font-size: 0.78rem;
+    line-height: 1.6;
+    color: #7a4b00;
+    background: #fff3d6;
+    border-bottom: 1px solid var(--border);
+}
+.scanned-text-head {
+    flex: 0 0 auto;
+    padding: 6px 12px;
+    font-size: 0.8rem;
+    color: var(--text-secondary);
+    border-bottom: 1px solid var(--border);
+}
+.scanned-text-head:empty { display: none; }
+.scanned-text-body {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 12px 14px;
+    font-size: 1.05rem;
+    line-height: 2;
+    white-space: pre-wrap;
+    user-select: text;
+}
+.scanned-text-body.scanned-text-dim { opacity: 0.55; }
+
+/* Missing-PDF / error message, centred over the viewer area. */
+#scanned-message {
+    position: absolute;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    left: 0;
+    z-index: 3;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 14px;
+    padding: 24px;
+    text-align: center;
+    background: var(--bg-reader);
+    color: var(--text-primary);
+    font-size: 1.05rem;
+    line-height: 1.9;
+}
+#scanned-message.hidden { display: none; }
+#scanned-message-actions { display: flex; gap: 10px; }
+#scanned-message-actions button {
+    font-family: inherit;
+    font-size: 0.95rem;
+    padding: 6px 18px;
+    border-radius: 6px;
+    border: 1px solid var(--accent);
+    background: var(--accent);
+    color: #fff;
+    cursor: pointer;
+}
+#scanned-message-actions button:hover { filter: brightness(1.1); }
+#scanned-message-actions button.hidden { display: none; }
+#scanned-message.scanned-loading { background: transparent; pointer-events: none; color: var(--text-secondary); }
+
+/* A scanned tab in the strip is told apart by a thin accent edge. */
+.reader-tab-scanned { border-bottom: 2px solid var(--accent); }
+
+/* Controls that have no meaning for a scanned page (font, tashkeel, the
+   linked-PDF split view) stay visible but greyed out while its tab is active. */
+.controls .scanned-disabled {
+    opacity: 0.4;
+    cursor: not-allowed;
+}
+
+/* The OCR panel's TOC follows the page being read (setOcrCurrentPage in app.js). */
+.ocr-toc-item.ocr-toc-active {
+    background: var(--accent);
+    color: #fff;
+}
+.ocr-toc-item.ocr-toc-active .ocr-toc-page { color: #fff; }
+.ocr-book.ocr-current > .ocr-book-row .ocr-book-title,
+.ocr-article.ocr-current .ocr-article-title { color: var(--accent); font-weight: bold; }
+/* SCANNED-DOCUMENT READER — END */

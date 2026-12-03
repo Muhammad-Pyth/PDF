@@ -1,0 +1,2522 @@
+#!/usr/bin/env python3
+"""
+Gemini OCR Pipeline - scanned PDF books -> SQLite (pages, headings, TOC, printed pages, FTS5),
+plus an optional Tesseract pass that stores word positions (word_boxes) for search-hit highlighting,
+plus the Embeddings step that builds the semantic-search vectors (vec_pages) the search blueprint queries.
+
+Install:  pip install requests pymupdf sqlite-vec    (+ Tesseract-OCR with ara.traineddata for the word-box pass)
+Optional: pip install tkinterdnd2      drag & drop of PDFs / folders onto the queue
+          (fallback if it does not load on your system: pip install windnd)
+Run:      python gemini_ocr_pipeline.py
+Headless (uses the saved settings in ocr_pipeline_config.json):
+          python gemini_ocr_pipeline.py --embed [--rebuild]     embeddings run (resumable)
+          python gemini_ocr_pipeline.py --slim [file.db]        one-time shrink of an existing database
+          python gemini_ocr_pipeline.py --renormalize file.db
+
+Design notes
+- The raw OCR text is an index layer only; the PDF page stays the authority.
+- Resumable: pages already 'done' are skipped (books are identified by file hash).
+- The queue is processed TOP TO BOTTOM (use Move up / Move down, or drag-and-drop order, to arrange it).
+- Headings (h1..h3) on each page = the state in effect at the END of that page.
+  Precedence: PDF outline > table of contents (set 'TOC pages' per book) > model-detected headings.
+- Shared index/TOC volume (multi-volume books): queue the index volume as its own item with Kind = Index
+  ('TOC pages' = the pages holding the entries, blank = whole PDF; 'Vol map' = optional printed-page ranges per
+  volume, e.g. 1-320:1, 321-650:2). In every content volume set 'TOC from' to that item and fill its Volume
+  number. The entries are stored against the index volume with a volume number (read from the index by Gemini,
+  or taken from the Vol map) and each content volume resolves only ITS entries against ITS pages. Volumes that are
+  not processed yet simply wait; they resolve when they are processed, whichever order the queue runs in.
+  A TOC inside the book's own PDF ('TOC pages' on a content volume) works exactly as before and takes precedence.
+  The index volume itself is stored as a normal, searchable book (kind 'index') that gets no heading context.
+- Tesseract pass: Gemini text decides WHETHER a page matches a search; Tesseract word boxes only say
+  WHERE the words sit on the page. Runs in a process pool, independent of the Gemini quota, resumable.
+- Embeddings: vec_pages (sqlite-vec, float32) is the ONLY copy of the vectors; vec_pages_bin (1-bit) is the
+  shortlist index and is rebuilt from it with no API calls; page_embeddings is slim bookkeeping (page, model,
+  dim, text hash) used to resume. The search blueprint only READS these tables.
+"""
+import os
+import sys
+import re
+import json
+import time
+import queue
+import sqlite3
+import hashlib
+import difflib
+import base64
+import threading
+import traceback
+import concurrent.futures
+from collections import Counter, defaultdict
+from datetime import datetime
+
+import requests
+import fitz  # PyMuPDF
+try:
+    import sqlite_vec                       # pip install sqlite-vec (needed by the Embeddings step only)
+    VEC_OK = True
+except ImportError:
+    sqlite_vec, VEC_OK = None, False
+import tkinter as tk
+from tkinter import ttk, filedialog, messagebox, simpledialog, scrolledtext
+
+try:                                        # optional drag & drop (pip install tkinterdnd2)
+    from tkinterdnd2 import TkinterDnD, DND_FILES
+except Exception:
+    TkinterDnD = DND_FILES = None
+try:                                        # optional fallback (pip install windnd, Windows only)
+    import windnd
+except Exception:
+    windnd = None
+
+import ocr_wordboxes as owb
+
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
+CFG_PATH = os.path.join(APP_DIR, "ocr_pipeline_config.json")
+DEFAULT_URL = "https://generativelanguage.googleapis.com/v1beta"
+
+PROMPT_REV = 2  # bump to replace a saved prompt in the config file
+VEC_CHUNK = 64   # sqlite-vec chunk_size (multiple of 8): it reserves whole chunks PER BOOK, so keep it small
+
+DEFAULT_PROMPT = """You are transcribing ONE page of a classical Arabic book from a scanned image.
+Return JSON with these fields:
+- "text": the full page transcribed exactly as printed, in reading order. Keep all diacritics (tashkeel), punctuation, Quranic marks and line breaks. Keep headings inside the text too. Put footnotes at the end, separated by a line containing only "---". Never correct, modernize, complete, translate or re-spell anything, even if it looks like an error. If you cannot read a word with confidence, write [?] instead of guessing: a wrong guess is worse than [?]. This includes decorative or calligraphic title lettering you cannot read reliably.
+- "headings": chapter/section headings that appear on this page, in order, each as {"text": exact heading text, "level": 1, 2 or 3}. Cover, title, copyright and dedication pages have NO headings: return an empty list for them. Level 1 = كتاب, part titles and front-matter titles (مقدمة, تقديم, فهرس المحتويات); level 2 = باب; level 3 = فصل, مسألة or other minor headings. Only standalone titled lines count. Never invent headings and ignore running page headers. Use an empty list if there are none.
+- "printed_page": the page number printed in the header or footer margin, exactly as printed, or null if none is visible. Ignore footnote numbers, bracketed series numbers and ISBN/catalog numbers.
+Output JSON only."""
+
+TOC_PROMPT = """You are reading ONE page of the table of contents (فهرس) of a classical Arabic book from a scanned image.
+Return JSON with these fields:
+- "text": the page transcribed exactly as printed (keep diacritics; never correct or complete anything; write [?] for any word you cannot read with confidence).
+- "entries": every contents entry on this page, in order, each as {"title": exact title without dot leaders and without the page number, "level": 1, 2 or 3, "printed_page": the page number at the end of the line as printed, or null}. Infer the level from indentation, numbering and typography: 1 = كتاب, part or major division; 2 = باب; 3 = فصل, مسألة or other sub-entry. Do not skip or invent entries.
+- "printed_page": the page number printed in this page's own margin, or null.
+Output JSON only."""
+
+TOC_PROMPT_INDEX = """You are reading ONE page of a combined table of contents / index (فهرس) that covers SEVERAL volumes of one classical Arabic book, from a scanned image.
+Return JSON with these fields:
+- "text": the page transcribed exactly as printed (keep diacritics; never correct or complete anything; write [?] for any word you cannot read with confidence).
+- "entries": every contents entry on this page, in order, each as {"title": exact title without dot leaders and without the page number, "level": 1, 2 or 3, "printed_page": the page number as printed (the page number only, without the volume), or null, "volume": the volume number this entry belongs to, or null}. Infer the level from indentation, numbering and typography: 1 = كتاب, part or major division; 2 = باب; 3 = فصل, مسألة or other sub-entry. Do not skip or invent entries.
+  The volume comes from what is printed: a volume heading on this page (e.g. الجزء الثاني) applies to the entries below it until the next volume heading. If an entry shows a pair of numbers joined by a slash or colon (e.g. 290/1 or ٢/٥), one number is the volume and the other is the page. @@PAIR@@ Write the volume as an integer in Western digits. If you cannot tell the volume, use null: never guess.
+- "printed_page": the page number printed in this page's own margin, or null.
+Output JSON only."""
+
+PAIR_ORDERS = ("auto", "vol", "page")
+PAIR_TEXT = {
+    "auto": ("Decide which number is the volume from the whole page and from consistency: the volume is the small "
+             "number, it never decreases from one entry to the next down the index and stays the same for many "
+             "entries, while the page number varies and starts again from a low value whenever the volume goes "
+             "up. Apply the same decision to every entry."),
+    "vol": ("In this index the pair is always volume then page in Arabic reading order: the volume is the number "
+            "on the RIGHT of the slash (read first) and the page is the number on the LEFT."),
+    "page": ("In this index the pair is always page then volume in Arabic reading order: the page is the number "
+             "on the RIGHT of the slash (read first) and the volume is the number on the LEFT."),
+}
+
+
+def norm_pair(v):
+    v = str(v or "").strip().lower()
+    return v if v in PAIR_ORDERS else "auto"
+
+
+def index_prompt(pair):
+    return TOC_PROMPT_INDEX.replace("@@PAIR@@", PAIR_TEXT[norm_pair(pair)])
+
+
+RESPONSE_SCHEMA = {
+    "type": "OBJECT",
+    "properties": {
+        "text": {"type": "STRING"},
+        "headings": {
+            "type": "ARRAY",
+            "items": {
+                "type": "OBJECT",
+                "properties": {"text": {"type": "STRING"}, "level": {"type": "INTEGER"}},
+                "required": ["text", "level"],
+            },
+        },
+        "printed_page": {"type": "STRING", "nullable": True},
+    },
+    "required": ["text", "headings"],
+}
+
+RESPONSE_SCHEMA_TOC = {
+    "type": "OBJECT",
+    "properties": {
+        "text": {"type": "STRING"},
+        "entries": {
+            "type": "ARRAY",
+            "items": {
+                "type": "OBJECT",
+                "properties": {"title": {"type": "STRING"}, "level": {"type": "INTEGER"},
+                               "printed_page": {"type": "STRING", "nullable": True}},
+                "required": ["title", "level"],
+            },
+        },
+        "printed_page": {"type": "STRING", "nullable": True},
+    },
+    "required": ["text", "entries"],
+}
+
+RESPONSE_SCHEMA_INDEX = {
+    "type": "OBJECT",
+    "properties": {
+        "text": {"type": "STRING"},
+        "entries": {
+            "type": "ARRAY",
+            "items": {
+                "type": "OBJECT",
+                "properties": {"title": {"type": "STRING"}, "level": {"type": "INTEGER"},
+                               "printed_page": {"type": "STRING", "nullable": True},
+                               "volume": {"type": "STRING", "nullable": True}},
+                "required": ["title", "level"],
+            },
+        },
+        "printed_page": {"type": "STRING", "nullable": True},
+    },
+    "required": ["text", "entries"],
+}
+
+SAFETY = [{"category": c, "threshold": "BLOCK_NONE"} for c in (
+    "HARM_CATEGORY_HARASSMENT", "HARM_CATEGORY_HATE_SPEECH",
+    "HARM_CATEGORY_SEXUALLY_EXPLICIT", "HARM_CATEGORY_DANGEROUS_CONTENT")]
+
+# ----------------------------------------------------------------------------
+# Normalization (apply the SAME function to queries in the search app)
+# ----------------------------------------------------------------------------
+_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
+NORMALIZER_ID = "app-v1"
+# Mirror of app.py normalize_arabic() - the query side of the main app. Keep identical, so that
+# queries typed in the app match text_norm here. Two deliberate additions: whitespace is collapsed
+# (so trigram search works across line breaks) and Quranic annotation marks are stripped.
+_DIGIT_MAP = {**{0x0660 + i: 0x30 + i for i in range(10)}, **{0x06F0 + i: 0x30 + i for i in range(10)}}
+
+
+def normalize(s):
+    if not s:
+        return ""
+    s = str(s).translate(_DIGIT_MAP)
+    s = re.sub("[\u064B-\u065F\u0670\u0640]", "", s)
+    s = re.sub("[\u0622\u0623\u0625]", "\u0627", s)
+    s = s.replace("\u0649", "\u064A")
+    s = re.sub("[\u200B-\u200F\u202A-\u202E\uFEFF]", "", s)
+    s = re.sub("[:\\.،؛؟!()\\[\\]«»]", "", s)
+    s = re.sub("[\u0610-\u061A\u06D6-\u06ED]", "", s)   # addition: Quranic annotation marks
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def parse_int(s):
+    if not s:
+        return None
+    m = re.search(r"\d+", normalize(str(s)))
+    return int(m.group()) if m else None
+
+
+def match_norm(s):
+    """normalize() plus punctuation removal - used to compare TOC titles with page lines."""
+    return re.sub(r"\s+", " ", re.sub(r"[^\w\s]", " ", normalize(s))).strip()
+
+
+def parse_range(s):
+    s = (s or "").strip().translate(_DIGITS)
+    if not s:
+        return None
+    m = re.fullmatch(r"(\d+)\s*[-\u2013]\s*(\d+)|(\d+)", s)
+    if not m:
+        raise ValueError(f"bad page range: {s!r}")
+    a = int(m.group(1) or m.group(3))
+    b = int(m.group(2) or m.group(3))
+    if b < a:
+        raise ValueError(f"bad page range: {s!r}")
+    return a, b
+
+
+def parse_volmap(s):
+    """'1-320:1, 321-650:2' -> [(1, 320, 1), (321, 650, 2)]: printed-page range -> volume number."""
+    out = []
+    for part in re.split(r"[;,\u060C\n]+", (s or "").translate(_DIGITS)):
+        part = part.strip()
+        if not part:
+            continue
+        m = re.fullmatch(r"(\d+)\s*[-\u2013]\s*(\d+)\s*[:=]\s*(\d+)", part)
+        if not m:
+            raise ValueError(f"bad volume map entry: {part!r} (use e.g. 1-320:1, 321-650:2)")
+        a, b, v = (int(x) for x in m.groups())
+        if b < a:
+            raise ValueError(f"bad volume map entry: {part!r}")
+        out.append((a, b, v))
+    return out
+
+
+def entry_volume(vol, printed_int, vmap):
+    """Volume of an index entry: the one read from the index when present, else looked up in the volume map."""
+    if vol is not None:
+        return vol
+    if printed_int is not None:
+        for a, b, v in vmap:
+            if a <= printed_int <= b:
+                return v
+    return None
+
+
+def natural_key(path):
+    return [int(t) if t.isdigit() else t.lower() for t in re.split(r"(\d+)", os.path.basename(path))]
+
+
+def title_score(tn, lines):
+    """Best fuzzy match (0..1) of a normalized title against single lines / wrapped line pairs."""
+    if not tn:
+        return 0.0
+    best = 0.0
+    for i, ln in enumerate(lines):
+        for cand in (ln, f"{ln} {lines[i + 1]}" if i + 1 < len(lines) else None):
+            if not cand:
+                continue
+            if tn in cand and len(cand) <= 2 * len(tn) + 10:
+                s = 1.0
+            else:
+                s = difflib.SequenceMatcher(None, tn, cand).ratio()
+            best = max(best, s)
+    return best
+
+
+def now():
+    return datetime.now().isoformat(timespec="seconds")
+
+
+_HASH_CACHE = {}
+
+
+def sha256_file(path):
+    try:
+        st = os.stat(path)
+        ck = (os.path.abspath(path), st.st_size, st.st_mtime_ns)
+    except OSError:
+        ck = None
+    if ck and ck in _HASH_CACHE:
+        return _HASH_CACHE[ck]
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    if ck:
+        _HASH_CACHE[ck] = h.hexdigest()
+    return h.hexdigest()
+
+
+# ----------------------------------------------------------------------------
+# Database
+# ----------------------------------------------------------------------------
+SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS books(
+  id INTEGER PRIMARY KEY,
+  title TEXT, author TEXT, volume TEXT,
+  file_name TEXT, file_path TEXT, file_hash TEXT UNIQUE,
+  total_pages INTEGER, has_outline INTEGER DEFAULT 0, page_offset INTEGER,
+  kind TEXT DEFAULT 'book',
+  ocr_model TEXT, prompt_version TEXT, created_at TEXT, updated_at TEXT);
+CREATE TABLE IF NOT EXISTS pages(
+  id INTEGER PRIMARY KEY,
+  book_id INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+  pdf_page INTEGER NOT NULL, pdf_label TEXT,
+  printed_page TEXT, printed_int INTEGER, printed_inferred INTEGER, printed_suspect INTEGER DEFAULT 0,
+  text_raw TEXT, text_norm TEXT, corrected_text TEXT,
+  h1 TEXT, h2 TEXT, h3 TEXT,
+  status TEXT DEFAULT 'pending', error TEXT, finish_reason TEXT,
+  ocr_model TEXT, tokens_in INTEGER, tokens_out INTEGER, raw_response TEXT, ocr_at TEXT,
+  UNIQUE(book_id, pdf_page));
+CREATE INDEX IF NOT EXISTS idx_pages_status ON pages(book_id, status);
+CREATE TABLE IF NOT EXISTS sections(
+  id INTEGER PRIMARY KEY,
+  book_id INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+  pdf_page INTEGER NOT NULL, seq INTEGER NOT NULL, level INTEGER,
+  heading_text TEXT, heading_norm TEXT, source TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_sections_book ON sections(book_id, pdf_page, seq);
+CREATE TABLE IF NOT EXISTS toc_entries(
+  id INTEGER PRIMARY KEY,
+  book_id INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+  seq INTEGER NOT NULL, level INTEGER, title TEXT, title_norm TEXT,
+  printed_page TEXT, printed_int INTEGER, src_pdf_page INTEGER,
+  pdf_page INTEGER, matched INTEGER DEFAULT 0, score REAL);
+CREATE INDEX IF NOT EXISTS idx_toc_book ON toc_entries(book_id, src_pdf_page, seq);
+CREATE TABLE IF NOT EXISTS page_embeddings(
+  page_id INTEGER PRIMARY KEY REFERENCES pages(id) ON DELETE CASCADE,
+  book_id INTEGER NOT NULL, model TEXT NOT NULL, dim INTEGER NOT NULL,
+  text_hash TEXT, embedded_at TEXT);
+CREATE INDEX IF NOT EXISTS idx_pe_book ON page_embeddings(book_id);
+CREATE TABLE IF NOT EXISTS ocr_log(
+  id INTEGER PRIMARY KEY, ts TEXT, book_id INTEGER, pdf_page INTEGER, level TEXT, message TEXT);
+"""
+
+
+KINDS = ("book", "article", "index")
+
+
+def norm_kind(v):
+    """Queue/config value -> 'book', 'article' or 'index' (anything else, including a missing key, means 'book')."""
+    v = str(v or "").strip().lower()
+    return v if v in KINDS else "book"
+
+
+def ensure_kind_column(db):
+    """Older databases have no books.kind: add it once (existing rows become 'book'). Safe to call repeatedly."""
+    cols = [r[1] for r in db.execute("PRAGMA table_info(books)")]
+    if "kind" not in cols:
+        db.execute("ALTER TABLE books ADD COLUMN kind TEXT DEFAULT 'book'")
+    db.execute("UPDATE books SET kind='book' WHERE kind IS NULL OR kind NOT IN ('book','article','index')")
+
+
+def ensure_toc_columns(db):
+    """Shared index/TOC volumes: books.toc_book_id (the index volume a content volume takes its TOC from) and
+    toc_entries.vol (the volume an index entry belongs to). Added once to older databases; safe to repeat."""
+    cols = [r[1] for r in db.execute("PRAGMA table_info(books)")]
+    if "toc_book_id" not in cols:
+        db.execute("ALTER TABLE books ADD COLUMN toc_book_id INTEGER")
+    cols = [r[1] for r in db.execute("PRAGMA table_info(toc_entries)")]
+    if "vol" not in cols:
+        db.execute("ALTER TABLE toc_entries ADD COLUMN vol INTEGER")
+
+
+def fts_sql(name, extra=""):
+    return f"""
+CREATE VIRTUAL TABLE IF NOT EXISTS {name} USING fts5(text_norm, content='pages', content_rowid='id'{extra});
+CREATE TRIGGER IF NOT EXISTS {name}_ai AFTER INSERT ON pages BEGIN
+  INSERT INTO {name}(rowid, text_norm) VALUES (new.id, new.text_norm); END;
+CREATE TRIGGER IF NOT EXISTS {name}_ad AFTER DELETE ON pages BEGIN
+  INSERT INTO {name}({name}, rowid, text_norm) VALUES ('delete', old.id, old.text_norm); END;
+CREATE TRIGGER IF NOT EXISTS {name}_au AFTER UPDATE OF text_norm ON pages BEGIN
+  INSERT INTO {name}({name}, rowid, text_norm) VALUES ('delete', old.id, old.text_norm);
+  INSERT INTO {name}(rowid, text_norm) VALUES (new.id, new.text_norm); END;
+"""
+
+
+def open_db(path):
+    db = sqlite3.connect(path)
+    db.execute("PRAGMA foreign_keys=ON")
+    db.execute("PRAGMA journal_mode=WAL")
+    db.executescript(SCHEMA_SQL)
+    ensure_kind_column(db)
+    ensure_toc_columns(db)
+    owb.ensure_schema(db)
+    warnings = []
+    for name, extra in (("pages_fts", ""), ("pages_tri", ", tokenize='trigram'")):
+        try:
+            db.executescript(fts_sql(name, extra))
+        except sqlite3.OperationalError as e:
+            warnings.append(f"Could not create {name}: {e} (SQLite {sqlite3.sqlite_version}; trigram needs 3.34+)")
+    db.execute("INSERT OR IGNORE INTO meta(key,value) VALUES('schema_version','1')")
+    if not db.execute("SELECT 1 FROM pages LIMIT 1").fetchone():      # brand-new DB: already current
+        db.execute("INSERT OR IGNORE INTO meta(key,value) VALUES('normalizer',?)", (NORMALIZER_ID,))
+    db.commit()
+    return db, warnings
+
+
+def renormalize_db(path):
+    """Recompute every search-text column from the stored raw OCR (no API calls) and rebuild the FTS indexes.
+    (Tesseract word boxes need nothing: only the raw word is stored and it is normalized on load.)"""
+    db, _ = open_db(path)
+    try:
+        rows = db.execute("SELECT id, text_raw FROM pages WHERE text_raw IS NOT NULL").fetchall()
+        for pid, raw in rows:
+            db.execute("UPDATE pages SET text_norm=? WHERE id=?", (normalize(raw), pid))
+        for sid, t in db.execute("SELECT id, heading_text FROM sections").fetchall():
+            db.execute("UPDATE sections SET heading_norm=? WHERE id=?", (normalize(t), sid))
+        for eid, t in db.execute("SELECT id, title FROM toc_entries").fetchall():
+            db.execute("UPDATE toc_entries SET title_norm=? WHERE id=?", (match_norm(t), eid))
+        for name in ("pages_fts", "pages_tri"):
+            try:
+                db.execute(f"INSERT INTO {name}({name}) VALUES('rebuild')")
+            except sqlite3.OperationalError:
+                pass
+        db.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('normalizer',?)", (NORMALIZER_ID,))
+        db.commit()
+        return len(rows)
+    finally:
+        db.close()
+
+
+def ensure_book(db, it, path, n):
+    """Book row id for this PDF (by file hash). Creates a minimal row if the Gemini pass never ran."""
+    fhash = sha256_file(path)
+    row = db.execute("SELECT id FROM books WHERE file_hash=?", (fhash,)).fetchone()
+    if row:
+        # kind is deliberately not touched here: it is set by the Gemini pass (from the queue / Edit metadata)
+        db.execute("UPDATE books SET file_path=?, total_pages=? WHERE id=?", (path, n, row[0]))
+        return row[0]
+    return db.execute(
+        "INSERT INTO books(title,author,volume,kind,file_name,file_path,file_hash,total_pages,created_at,updated_at)"
+        " VALUES(?,?,?,?,?,?,?,?,?,?)",
+        (it["title"], it["author"], it["volume"], norm_kind(it.get("kind")), os.path.basename(path), path, fhash, n,
+         now(), now())).lastrowid
+
+
+# ----------------------------------------------------------------------------
+# Gemini REST client
+# ----------------------------------------------------------------------------
+class FatalError(Exception):
+    """Bad key / model / URL - stop the whole run."""
+
+
+class QuotaExhausted(Exception):
+    """Rate or daily quota exhausted - stop and resume later."""
+
+
+class PageError(Exception):
+    """This page failed; record it and continue."""
+
+    def __init__(self, msg, finish=None):
+        super().__init__(msg)
+        self.finish = finish
+
+
+_GATE_LOCK = threading.Lock()
+_GATE = {"until": 0.0}          # shared back-off: after a 429 every worker waits
+
+
+def thinking_config(cfg):
+    """generationConfig.thinkingConfig for the chosen setting, or None (= model default).
+    Setting: '' (default), off, minimal, low, medium, high, or a token budget (2.5 models)."""
+    v = str(cfg.get("think") or "").strip().lower()
+    if not v or v in ("default", "auto"):
+        return None
+    model = (cfg.get("model") or "").lower()
+    if "gemini-3" in model:                       # Gemini 3: thinkingLevel
+        lv = {"off": "minimal", "0": "minimal"}.get(v, v)
+        return {"thinkingLevel": lv} if lv in ("minimal", "low", "medium", "high") else None
+    budget = {"off": 0, "minimal": 0, "low": 1024, "medium": 8192, "high": 24576}.get(v)
+    if budget is None:                            # 2.5 and others: thinkingBudget
+        try:
+            budget = int(v)
+        except ValueError:
+            return None
+    return {"thinkingBudget": budget}
+
+
+def call_gemini(cfg, img_b64, stop, log, prompt=None, schema=None):
+    url = f"{cfg['base_url'].rstrip('/')}/models/{cfg['model']}:generateContent"
+    headers = {"x-goog-api-key": cfg["api_key"], "Content-Type": "application/json"}
+    body = {
+        "contents": [{"parts": [
+            {"inline_data": {"mime_type": "image/png", "data": img_b64}},
+            {"text": prompt or cfg["prompt"]}]}],
+        "generationConfig": {
+            "temperature": 0,
+            "maxOutputTokens": cfg["max_tokens"],
+            "responseMimeType": "application/json",
+            "responseSchema": schema or RESPONSE_SCHEMA},
+        "safetySettings": SAFETY,
+    }
+    if str(cfg.get("img_fmt") or "png").lower().startswith("jp") and img_b64[:4] == "/9j/":
+        body["contents"][0]["parts"][0]["inline_data"]["mime_type"] = "image/jpeg"
+    tc = thinking_config(cfg)
+    if tc:
+        body["generationConfig"]["thinkingConfig"] = tc
+    last = ""
+    for attempt in range(cfg["retries"] + 1):
+        if stop.is_set():
+            raise InterruptedError()
+        wait = min(30 * 2 ** attempt, 300)
+        while True:                               # honour a back-off set by any worker
+            with _GATE_LOCK:
+                gap = _GATE["until"] - time.time()
+            if gap <= 0:
+                break
+            if stop.wait(min(gap, 5)):
+                raise InterruptedError()
+        try:
+            r = requests.post(url, headers=headers, json=body, timeout=180)
+        except requests.RequestException as e:
+            last = f"network error: {e}"
+        else:
+            if r.status_code == 200:
+                return r.json()
+            txt = r.text
+            last = f"HTTP {r.status_code}: {txt[:200]}"
+            if r.status_code in (401, 403, 404) or (r.status_code == 400 and "API key" in txt):
+                raise FatalError(last)
+            if r.status_code == 400:
+                raise PageError(last)
+            if r.status_code == 429:
+                if "PerDay" in txt:
+                    raise QuotaExhausted(last)
+                m = re.search(r'"retryDelay":\s*"(\d+(?:\.\d+)?)s"', txt)
+                if m:
+                    wait = min(float(m.group(1)) + 2, 300)
+                with _GATE_LOCK:
+                    _GATE["until"] = max(_GATE["until"], time.time() + wait)
+        if attempt == cfg["retries"]:
+            break
+        log(f"{last} - retry {attempt + 1}/{cfg['retries']} in {int(wait)}s", "WARN")
+        if stop.wait(wait):
+            raise InterruptedError()
+    if "429" in last:
+        raise QuotaExhausted(last)
+    raise PageError(last)
+
+
+def parse_response(data, toc=False):
+    fb = data.get("promptFeedback") or {}
+    if fb.get("blockReason"):
+        raise PageError(f"blocked: {fb['blockReason']}", fb["blockReason"])
+    cands = data.get("candidates") or []
+    if not cands:
+        raise PageError("no candidates returned")
+    c = cands[0]
+    finish = c.get("finishReason")
+    parts = (c.get("content") or {}).get("parts") or []
+    txt = "".join(p.get("text", "") for p in parts if not p.get("thought"))
+    if not txt:
+        raise PageError(f"empty output (finishReason={finish})", finish)
+    try:
+        obj = json.loads(txt)
+    except ValueError:
+        raise PageError(f"invalid JSON (finishReason={finish})", finish)
+    u = data.get("usageMetadata") or {}
+    def lvl(v):
+        try:
+            return min(max(int(v), 1), 3)
+        except (TypeError, ValueError):
+            return 3
+    heads, entries = [], []
+    if toc:
+        for e in obj.get("entries") or []:
+            t = (e.get("title") or "").strip()
+            if t:
+                # 4th item: volume number (only the shared-index prompt asks for it; None otherwise)
+                entries.append((t, lvl(e.get("level")), e.get("printed_page") or None, parse_int(e.get("volume"))))
+    else:
+        for h in obj.get("headings") or []:
+            t = (h.get("text") or "").strip()
+            if t:
+                heads.append((t, lvl(h.get("level"))))
+    return {
+        "text": obj.get("text") or "",
+        "headings": heads,
+        "entries": entries,
+        "printed": (obj.get("printed_page") or None),
+        "finish": finish,
+        "tin": u.get("promptTokenCount"),
+        "tout": u.get("candidatesTokenCount"),
+        "tthink": u.get("thoughtsTokenCount"),
+        "raw": txt,
+    }
+
+# ----------------------------------------------------------------------------
+# Worker
+# ----------------------------------------------------------------------------
+class Worker(threading.Thread):
+    def __init__(self, cfg, files, ui_q, stop_evt):
+        super().__init__(daemon=True)
+        self.cfg, self.files, self.q, self.stop = cfg, files, ui_q, stop_evt
+        self.db = None
+        self.requests = 0
+        self.book_id = None
+        self.tok_in = self.tok_out = self.tok_think = 0
+        self.owner = None
+
+    def log(self, msg, level="INFO", page=None):
+        self.q.put(("log", level, msg))
+        if self.db is not None and threading.get_ident() == self.owner:   # sqlite: owner thread only
+            try:
+                self.db.execute(
+                    "INSERT INTO ocr_log(ts,book_id,pdf_page,level,message) VALUES(?,?,?,?,?)",
+                    (now(), self.book_id, page, level, msg))
+            except sqlite3.Error:
+                pass
+
+    def run(self):
+        self.owner = threading.get_ident()
+        _GATE["until"] = 0.0
+        try:
+            self.db, warns = open_db(self.cfg["db_path"])
+            for w in warns:
+                self.log(w, "WARN")
+            self.log(f"Database ready: {self.cfg['db_path']}")
+            nid = self.db.execute("SELECT value FROM meta WHERE key='normalizer'").fetchone()
+            if not nid or nid[0] != NORMALIZER_ID:
+                self.log("This DB was built with an older text normalizer - click 'Re-normalize DB' "
+                         "(local, no API calls) so it matches the main app's search.", "WARN")
+            for it in self.files:
+                if self.stop.is_set():
+                    break
+                self.process_book(it)
+        except FatalError as e:
+            self.log(f"Fatal: {e}", "ERROR")
+        except QuotaExhausted as e:
+            self.log(f"Quota exhausted ({e}). Stopped; run again later to resume.", "WARN")
+        except Exception:
+            self.log(traceback.format_exc(), "ERROR")
+        finally:
+            if self.db is not None:
+                self.log(f"Session: {self.requests} requests, tokens in/out/thinking = {self.tok_in}/{self.tok_out}/{self.tok_think}")
+                try:
+                    self.db.commit()
+                    self.db.close()
+                except sqlite3.Error:
+                    pass
+            self.q.put(("done", "gemini"))
+
+    def limit_reached(self):
+        cap = self.cfg["cap"]
+        if cap and self.requests >= cap:
+            self.log(f"Session request cap ({cap}) reached", "WARN")
+            self.stop.set()
+            return True
+        return False
+
+    def link_toc_source(self, bid, it, kind):
+        """Remember in the DB which index volume this content volume takes its TOC from (or clear the link)."""
+        db = self.db
+        src = (it.get("toc_src") or "").strip()
+        if kind == "index" or not src or os.path.normcase(src) == os.path.normcase(it["path"]):
+            db.execute("UPDATE books SET toc_book_id=NULL WHERE id=?", (bid,))
+            return
+        src_it = next((f for f in self.files if f["path"] == src), None)
+        if not src_it or not os.path.isfile(src):
+            self.log(f"TOC volume '{os.path.basename(src)}' is not in the queue; the link was left unchanged", "WARN")
+            return
+        with fitz.open(src) as d:
+            n = d.page_count
+        sid = ensure_book(db, src_it, src, n)
+        db.execute("UPDATE books SET toc_book_id=? WHERE id=?", (sid, bid))
+        self.log(f"TOC for this volume comes from the index volume '{src_it['title']}'")
+
+    def process_book(self, it):
+        c, db = self.cfg, self.db
+        path = it["path"]
+        kind = norm_kind(it.get("kind"))
+        self.log(f"Opening {os.path.basename(path)} ...")
+        fhash = sha256_file(path)
+        doc = fitz.open(path)
+        n = doc.page_count
+        pver = hashlib.sha1((c["prompt"] + TOC_PROMPT).encode("utf-8")).hexdigest()[:8]
+        row = db.execute("SELECT id FROM books WHERE file_hash=?", (fhash,)).fetchone()
+        if row:
+            bid = row[0]
+            db.execute("UPDATE books SET title=?,author=?,volume=?,kind=?,file_path=?,total_pages=?,"
+                       "ocr_model=?,prompt_version=?,updated_at=? WHERE id=?",
+                       (it["title"], it["author"], it["volume"], kind, path, n,
+                        c["model"], pver, now(), bid))
+        else:
+            bid = db.execute(
+                "INSERT INTO books(title,author,volume,kind,file_name,file_path,file_hash,total_pages,"
+                "ocr_model,prompt_version,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                (it["title"], it["author"], it["volume"], kind, os.path.basename(path), path,
+                 fhash, n, c["model"], pver, now(), now())).lastrowid
+        self.book_id = bid
+        self.link_toc_source(bid, it, kind)
+        pair = norm_pair(it.get("pair"))
+        if kind == "index":
+            db.execute("INSERT OR REPLACE INTO meta(key,value) VALUES(?,?)",
+                       (f"volmap:{bid}", (it.get("volmap") or "").strip()))
+            old_pair = meta_get(db, f"tocpair:{bid}")
+            if old_pair is not None and old_pair != pair:      # pair order changed: read the index pages again
+                db.execute("DELETE FROM meta WHERE key LIKE ?", (f"toc:{bid}:%",))
+                self.log(f"Pair order changed ({old_pair} -> {pair}): the index pages will be read again")
+            db.execute("INSERT OR REPLACE INTO meta(key,value) VALUES(?,?)", (f"tocpair:{bid}", pair))
+        db.commit()
+
+        # PDF outline (free, accurate when present)
+        toc = doc.get_toc()
+        has_outline = db.execute(
+            "SELECT 1 FROM sections WHERE book_id=? AND source='pdf_outline' LIMIT 1", (bid,)).fetchone()
+        if toc and not has_outline:
+            k = 0
+            for lvl, title, pg in toc:
+                if 1 <= pg <= n and title.strip():
+                    db.execute("INSERT INTO sections(book_id,pdf_page,seq,level,heading_text,heading_norm,source)"
+                               " VALUES(?,?,?,?,?,?,'pdf_outline')",
+                               (bid, pg, k, min(max(lvl, 1), 3), title.strip(), normalize(title)))
+                    k += 1
+            db.execute("UPDATE books SET has_outline=1 WHERE id=?", (bid,))
+            self.log(f"PDF outline found: {k} entries stored")
+        db.commit()
+
+        first = max(1, c["start"] or 1)
+        last = min(n, c["end"] or n)
+        rng = parse_range(it.get("toc"))
+        if rng:
+            toc_pages = sorted(range(max(1, rng[0]), min(n, rng[1]) + 1))
+        elif kind == "index":           # an index volume without a range: every page holds entries
+            toc_pages = list(range(first, last + 1))
+        else:
+            toc_pages = []
+        done = {r[0] for r in db.execute(
+            "SELECT pdf_page FROM pages WHERE book_id=? AND status='done'", (bid,))}
+        todo = [p for p in range(first, last + 1) if p not in done and p not in toc_pages]
+        self.log(f"'{it['title']}': {n} pages, {len(done)} already done, {len(todo)} to process"
+                 + (f", {'index' if kind == 'index' else 'TOC'} pages {toc_pages[0]}-{toc_pages[-1]}"
+                    if toc_pages else ""))
+
+        try:
+            for k, pno in enumerate(toc_pages, 1):   # table-of-contents pass (structured entries)
+                if self.stop.is_set() or self.limit_reached():
+                    break
+                if db.execute("SELECT 1 FROM meta WHERE key=?", (f"toc:{bid}:{pno}",)).fetchone():
+                    continue
+                try:
+                    self.ocr_page(doc, bid, n, pno, toc=True, index=(kind == "index"), pair=pair)
+                except InterruptedError:
+                    break
+                self.q.put(("progress", k, len(toc_pages), f"{it['title']} - TOC page {pno}"))
+                self.stop.wait(c["delay"])
+            self.run_pages_parallel(doc, bid, n, todo, it)
+            if self.stop.is_set():
+                self.log("Stopped (user request or cap)", "WARN")
+        finally:
+            self.postprocess(bid)
+
+    def page_label(self, page):
+        try:
+            return page.get_label() or None
+        except Exception:
+            return None
+
+    def render_page(self, doc, pno):
+        pix = doc[pno - 1].get_pixmap(dpi=self.cfg["dpi"], colorspace=fitz.csGRAY)
+        if str(self.cfg.get("img_fmt") or "png").lower().startswith("jp"):
+            try:
+                self.mime = "image/jpeg"
+                return base64.b64encode(pix.tobytes("jpeg", jpg_quality=95)).decode()
+            except Exception:                     # old PyMuPDF without jpg_quality: fall back to PNG
+                pass
+        self.mime = "image/png"
+        return base64.b64encode(pix.tobytes("png")).decode()
+
+    def fetch_page(self, img, toc=False, index=False, pair="auto"):
+        """API call + parse only (no DB, no fitz): safe to run in a pool thread."""
+        if toc:
+            prompt, schema = ((index_prompt(pair), RESPONSE_SCHEMA_INDEX) if index else (TOC_PROMPT, RESPONSE_SCHEMA_TOC))
+        else:
+            prompt, schema = None, None
+        data = call_gemini(self.cfg, img, self.stop, self.log, prompt, schema)
+        return parse_response(data, toc)
+
+    def ocr_page(self, doc, bid, n, pno, toc=False, index=False, pair="auto"):
+        label = self.page_label(doc[pno - 1])
+        try:
+            img = self.render_page(doc, pno)
+            self.requests += 1
+            res = self.fetch_page(img, toc, index, pair)
+        except PageError as e:
+            return self.fail_page(bid, pno, n, label, e)
+        return self.commit_page(bid, pno, n, label, res, toc)
+
+    def fail_page(self, bid, pno, n, label, e):
+        self.save_page(bid, pno, label, "error", str(e), None, e.finish)
+        self.db.commit()
+        self.log(f"Page {pno}/{n} FAILED: {e}", "ERROR", page=pno)
+        return False
+
+    def commit_page(self, bid, pno, n, label, res, toc=False):
+        db = self.db
+        self.tok_in += res["tin"] or 0
+        self.tok_out += res["tout"] or 0
+        self.tok_think += res.get("tthink") or 0
+        self.save_page(bid, pno, label, "done", None, res)
+        db.execute("DELETE FROM sections WHERE book_id=? AND pdf_page=? AND source='gemini'", (bid, pno))
+        for seq, (t, lvl) in enumerate(res["headings"]):
+            db.execute("INSERT INTO sections(book_id,pdf_page,seq,level,heading_text,heading_norm,source)"
+                       " VALUES(?,?,?,?,?,?,'gemini')", (bid, pno, seq, lvl, t, normalize(t)))
+        if toc:
+            db.execute("DELETE FROM toc_entries WHERE book_id=? AND src_pdf_page=?", (bid, pno))
+            for seq, (t, lvl, pp, vol) in enumerate(res["entries"]):
+                db.execute("INSERT INTO toc_entries(book_id,seq,level,title,title_norm,printed_page,"
+                           "printed_int,src_pdf_page,vol) VALUES(?,?,?,?,?,?,?,?,?)",
+                           (bid, seq, lvl, t, match_norm(t), pp, parse_int(pp), pno, vol))
+            db.execute("INSERT OR REPLACE INTO meta(key,value) VALUES(?,?)", (f"toc:{bid}:{pno}", now()))
+        db.commit()
+        extra = (f"{len(res['entries'])} TOC entries" if toc
+                 else f"{len(res['headings'])} headings, printed={res['printed']}")
+        th = res.get("tthink")
+        self.log(f"Page {pno}/{n} OK{' [TOC]' if toc else ''} - {len(res['text'])} chars, {extra}, "
+                 f"tokens in/out/think = {res['tin']}/{res['tout']}/{th if th is not None else 0}", page=pno)
+        return True
+
+    def run_pages_parallel(self, doc, bid, n, todo, it):
+        """Body pages through a bounded thread pool. Rendering and every DB write stay on this
+        thread; pool threads only do the HTTP call. workers=1 behaves like the old sequential loop."""
+        c = self.cfg
+        workers = max(1, min(int(c.get("workers") or 1), 8))
+        total, finished = len(todo), 0
+        pending = {}                      # future -> (pno, label)
+        it_ = iter(todo)
+        ex = concurrent.futures.ThreadPoolExecutor(max_workers=workers)
+        try:
+            exhausted = False
+            while True:
+                while not exhausted and len(pending) < workers:
+                    if self.stop.is_set() or self.limit_reached():
+                        exhausted = True
+                        break
+                    pno = next(it_, None)
+                    if pno is None:
+                        exhausted = True
+                        break
+                    label = self.page_label(doc[pno - 1])
+                    try:
+                        img = self.render_page(doc, pno)
+                    except Exception as e:
+                        self.fail_page(bid, pno, n, label, PageError(f"render failed: {e}"))
+                        finished += 1
+                        continue
+                    self.requests += 1
+                    pending[ex.submit(self.fetch_page, img)] = (pno, label)
+                    if self.stop.wait(c["delay"]):
+                        exhausted = True
+                        break
+                if not pending:
+                    break
+                done, _ = concurrent.futures.wait(
+                    list(pending), return_when=concurrent.futures.FIRST_COMPLETED)
+                for fut in done:
+                    pno, label = pending.pop(fut)
+                    try:
+                        res = fut.result()
+                    except PageError as e:
+                        self.fail_page(bid, pno, n, label, e)
+                    except InterruptedError:
+                        exhausted = True
+                        continue
+                    else:
+                        self.commit_page(bid, pno, n, label, res)
+                    finished += 1
+                    self.q.put(("progress", finished, total, f"{it['title']} - page {pno}"))
+        finally:
+            for f in pending:
+                f.cancel()
+            ex.shutdown(wait=True)
+
+    def save_page(self, bid, pno, label, status, err, res, finish=None):
+        r = res or {}
+        text = r.get("text")
+        printed = r.get("printed")
+        self.db.execute(
+            """INSERT INTO pages(book_id,pdf_page,pdf_label,printed_page,printed_int,text_raw,text_norm,
+                 status,error,finish_reason,ocr_model,tokens_in,tokens_out,raw_response,ocr_at)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+               ON CONFLICT(book_id,pdf_page) DO UPDATE SET
+                 pdf_label=excluded.pdf_label, printed_page=excluded.printed_page,
+                 printed_int=excluded.printed_int, text_raw=excluded.text_raw, text_norm=excluded.text_norm,
+                 status=excluded.status, error=excluded.error, finish_reason=excluded.finish_reason,
+                 ocr_model=excluded.ocr_model, tokens_in=excluded.tokens_in, tokens_out=excluded.tokens_out,
+                 raw_response=excluded.raw_response, ocr_at=excluded.ocr_at""",
+            (bid, pno, label, printed, parse_int(printed), text, normalize(text) if text else None,
+             status, err, r.get("finish") or finish, self.cfg["model"], r.get("tin"), r.get("tout"),
+             None, now()))      # raw_response is no longer kept: it only duplicated text_raw + headings
+
+    # -- post-processing (idempotent; runs after every book/run) ---------------
+    def postprocess(self, bid):
+        try:
+            kind = self.db.execute("SELECT kind FROM books WHERE id=?", (bid,)).fetchone()
+            kind = kind[0] if kind else "book"
+            self.fix_page_numbers(bid)
+            if kind == "index":
+                # An index volume is searchable text only: it gets no heading context itself, but its entries
+                # are (re)resolved for every content volume that points to it, whichever was processed first.
+                self.resolve_linked(bid)
+            else:
+                self.resolve_toc(bid)
+                self.assign_context(bid)
+            self.db.commit()
+            self.log("Post-processing done (page numbers, TOC, heading context)")
+        except Exception:
+            self.log("Post-processing failed:\n" + traceback.format_exc(), "ERROR")
+
+    def fix_page_numbers(self, bid):
+        """Piecewise printed-page inference: a printed number is trusted when its (printed - pdf) offset
+        matches that of its nearest known neighbours; other pages take the offset of the nearest trusted page."""
+        db = self.db
+        rows = db.execute("SELECT pdf_page, printed_int FROM pages WHERE book_id=? AND status='done' "
+                          "ORDER BY pdf_page", (bid,)).fetchall()
+        known = [(p, pi - p) for p, pi in rows if pi is not None]
+        suspect = {}
+        for p, pi in rows:
+            if pi is None:
+                continue
+            nd = [d for q, d in known if q < p][-2:] + [d for q, d in known if q > p][:2]
+            suspect[p] = 1 if (nd and (pi - p) not in nd) else 0
+        good = [(q, d) for q, d in known if not suspect.get(q)]
+        for p, pi in rows:
+            if pi is not None and not suspect[p]:
+                inf = pi
+            else:
+                cand = [(abs(q - p), q, d) for q, d in good if q != p]
+                inf = p + min(cand)[2] if cand else None
+            if inf is not None and inf < 1:
+                inf = None
+            db.execute("UPDATE pages SET printed_inferred=?,printed_suspect=? WHERE book_id=? AND pdf_page=?",
+                       (inf, suspect.get(p, 0), bid, p))
+        if good:
+            off, cnt = Counter(d for _, d in good).most_common(1)[0]
+            db.execute("UPDATE books SET page_offset=?,updated_at=? WHERE id=?", (off, now(), bid))
+        self.log(f"Page numbers: {len(good)} trusted, {sum(suspect.values())} suspect")
+
+    def shared_entries(self, bid):
+        """TOC entries for this content volume taken from its linked index volume: only the entries whose
+        volume (printed in the index, else from the index's Vol map) equals this book's Volume number."""
+        db = self.db
+        r = db.execute("SELECT toc_book_id, volume, title FROM books WHERE id=?", (bid,)).fetchone()
+        if not r or not r[0]:
+            return []
+        sid, volume, title = r
+        myvol = parse_int(volume)
+        if myvol is None:
+            self.log(f"'{title}': set its Volume number so entries of the shared index can be assigned to it", "WARN")
+            return []
+        try:
+            vmap = parse_volmap(meta_get(db, f"volmap:{sid}"))
+        except ValueError as e:
+            self.log(f"Vol map of the index volume ignored: {e}", "WARN")
+            vmap = []
+        out, unassigned = [], 0
+        for eid, lvl, t, tn, pi, sp, vol in db.execute(
+                "SELECT id, level, title, title_norm, printed_int, src_pdf_page, vol FROM toc_entries "
+                "WHERE book_id=? ORDER BY src_pdf_page, seq", (sid,)).fetchall():
+            ev = entry_volume(vol, pi, vmap)
+            if ev is None:
+                unassigned += 1
+            elif ev == myvol:
+                out.append((eid, lvl, t, tn, pi, sp))
+        if unassigned:
+            self.log(f"Shared index: {unassigned} entries have no volume (not printed in the index and not "
+                     f"covered by its Vol map)", "WARN")
+        return out
+
+    def resolve_linked(self, sid):
+        """Re-resolve the TOC (and heading context) of every book linked to this index volume."""
+        db = self.db
+        for cid, title in db.execute("SELECT id, title FROM books WHERE toc_book_id=?", (sid,)).fetchall():
+            self.log(f"Resolving the shared index for '{title}'")
+            self.resolve_toc(cid)
+            self.assign_context(cid)
+
+    def resolve_toc(self, bid):
+        """Map TOC entries (printed pages) to PDF pages, verify titles against page text, store as sections('toc').
+        Entries come from the book's own TOC pages; only when it has none, from its linked index volume."""
+        db = self.db
+        ents = db.execute("SELECT id, level, title, title_norm, printed_int, src_pdf_page FROM toc_entries "
+                          "WHERE book_id=? ORDER BY src_pdf_page, seq", (bid,)).fetchall()
+        shared = False
+        if not ents:
+            ents = self.shared_entries(bid)
+            shared = bool(ents)
+        if not ents:
+            return
+        body_start = 0 if shared else max(e[5] for e in ents)
+        pages, by_printed, by_inf = {}, {}, {}
+        for p, raw, inf, pi, sus in db.execute(
+                "SELECT pdf_page,text_raw,printed_inferred,printed_int,printed_suspect FROM pages "
+                "WHERE book_id=? AND status='done' AND pdf_page>? ORDER BY pdf_page", (bid, body_start)):
+            pages[p] = [match_norm(ln) for ln in (raw or "").splitlines() if ln.strip()]
+            if pi is not None and not sus:
+                by_printed.setdefault(pi, p)
+            if inf is not None:
+                by_inf.setdefault(inf, p)
+        db.execute("DELETE FROM sections WHERE book_id=? AND source='toc'", (bid,))
+        k = verified = pending = 0
+        for eid, lvl, title, tn, pi, _ in ents:
+            p0 = None if pi is None else (by_printed.get(pi) or by_inf.get(pi))
+            pdf, score, ok = None, 0.0, 0
+            if p0 is not None:
+                best = (-1.0, p0)
+                for p in (p0, p0 - 1, p0 + 1):
+                    if p in pages:
+                        s = title_score(tn, pages[p])
+                        if s > best[0] + 1e-9:
+                            best = (s, p)
+                score, pdf = max(best[0], 0.0), best[1]
+                ok = 1 if score >= 0.75 else 0
+                if not ok:
+                    pdf = p0
+            else:
+                pending += 1
+            db.execute("UPDATE toc_entries SET pdf_page=?,matched=?,score=? WHERE id=?",
+                       (pdf, ok, round(score, 3), eid))
+            if pdf is not None:
+                db.execute("INSERT INTO sections(book_id,pdf_page,seq,level,heading_text,heading_norm,source)"
+                           " VALUES(?,?,?,?,?,?,'toc')", (bid, pdf, k, lvl, title, tn))
+                k += 1
+            verified += ok
+        self.log(f"TOC{' (shared index volume)' if shared else ''}: {len(ents)} entries, {verified} verified "
+                 f"against page text, {k - verified} unverified, {pending} not yet placeable")
+
+    def assign_context(self, bid):
+        """Heading state (h1..h3) at the END of each page. Precedence: PDF outline > TOC > model headings."""
+        db = self.db
+
+        def has(s):
+            return db.execute("SELECT 1 FROM sections WHERE book_id=? AND source=? LIMIT 1", (bid, s)).fetchone()
+        src = "pdf_outline" if has("pdf_outline") else "toc" if has("toc") else "gemini"
+        by_page = defaultdict(list)
+        for pg, lvl, txt in db.execute(
+                "SELECT pdf_page, level, heading_text FROM sections WHERE book_id=? AND source=? "
+                "ORDER BY pdf_page, seq", (bid, src)):
+            by_page[pg].append((lvl, txt))
+        state = [None, None, None]
+        for (pg,) in db.execute("SELECT pdf_page FROM pages WHERE book_id=? ORDER BY pdf_page", (bid,)).fetchall():
+            for lvl, txt in by_page.get(pg, []):
+                state[lvl - 1] = txt
+                for j in range(lvl, 3):
+                    state[j] = None
+            db.execute("UPDATE pages SET h1=?,h2=?,h3=? WHERE book_id=? AND pdf_page=?",
+                       (state[0], state[1], state[2], bid, pg))
+        self.log(f"Heading context built from '{src}' headings")
+
+
+# ----------------------------------------------------------------------------
+# Tesseract word-box worker (process pool; independent of the Gemini quota)
+# ----------------------------------------------------------------------------
+class TessWorker(threading.Thread):
+    def __init__(self, cfg, files, ui_q, stop_evt):
+        super().__init__(daemon=True)
+        self.cfg, self.files, self.q, self.stop = cfg, files, ui_q, stop_evt
+        self.db = None
+        self.book_id = None
+
+    def log(self, msg, level="INFO", page=None):
+        self.q.put(("log", level, "[Tesseract] " + msg))
+        if self.db is not None:
+            try:
+                self.db.execute(
+                    "INSERT INTO ocr_log(ts,book_id,pdf_page,level,message) VALUES(?,?,?,?,?)",
+                    (now(), self.book_id, page, level, "[Tesseract] " + msg))
+            except sqlite3.Error:
+                pass
+
+    def run(self):
+        try:
+            c = self.cfg
+            exe = owb.find_tesseract(c["tess_path"])
+            if not exe:
+                self.log("tesseract.exe not found. Set its path in the Tesseract box (file or install folder).",
+                         "ERROR")
+                return
+            self.engine = "tesseract " + owb.tesseract_version(exe)
+            self.exe = exe
+            self.db, _ = open_db(c["db_path"])
+            self.log(f"{self.engine} ({exe}); lang={c['tess_lang']}, {c['tess_dpi']} DPI, "
+                     f"{c['tess_workers']} worker(s)")
+            for it in self.files:
+                if self.stop.is_set():
+                    break
+                self.process_book(it)
+        except Exception:
+            self.log(traceback.format_exc(), "ERROR")
+        finally:
+            if self.db is not None:
+                try:
+                    self.db.commit()
+                    self.db.close()
+                except sqlite3.Error:
+                    pass
+            self.q.put(("done", "tesseract"))
+
+    def process_book(self, it):
+        c, db = self.cfg, self.db
+        path = it["path"]
+        with fitz.open(path) as doc:
+            n = doc.page_count
+        bid = ensure_book(db, it, path, n)
+        self.book_id = bid
+        db.commit()
+        first = max(1, c["start"] or 1)
+        last = min(n, c["end"] or n)
+        have = set() if c["tess_force"] else {r[0] for r in db.execute(
+            "SELECT pdf_page FROM word_boxes WHERE book_id=?", (bid,))}
+        todo = [p for p in range(first, last + 1) if p not in have]
+        self.log(f"'{it['title']}': {n} pages, {len(have)} already have boxes, {len(todo)} to process")
+        if not todo:
+            return
+        args = [(path, p, c["tess_dpi"], self.exe, c["tess_lang"], c["tess_psm"], c["tess_data"] or None)
+                for p in todo]
+        workers = max(1, c["tess_workers"])
+        done_n = fails = 0
+        t0 = time.time()
+        # Bounded submission: at most 2 tasks per worker in flight, so Stop only waits for those.
+        pending = set()
+        it_args = iter(args)
+        with concurrent.futures.ProcessPoolExecutor(max_workers=workers) as ex:
+            def fill():
+                while len(pending) < workers * 2 and not self.stop.is_set():
+                    a = next(it_args, None)
+                    if a is None:
+                        return
+                    pending.add(ex.submit(owb.pool_task, a))
+            fill()
+            while pending:
+                finished, _ = concurrent.futures.wait(pending, timeout=0.5,
+                                                      return_when=concurrent.futures.FIRST_COMPLETED)
+                for fut in finished:
+                    pending.discard(fut)
+                    pno, words, mean, w, h, err = fut.result()
+                    done_n += 1
+                    if err:
+                        fails += 1
+                        self.log(f"Page {pno}/{n} FAILED: {err}", "ERROR", page=pno)
+                    else:
+                        kept = owb.save_page(db, bid, pno, words, mean, w, h, normalize,
+                                             self.engine, c["tess_lang"], c["tess_dpi"], c["tess_psm"])
+                        db.commit()
+                        self.log(f"Page {pno}/{n} OK - {len(kept)} words, mean conf {mean}", page=pno)
+                    self.q.put(("progress", done_n, len(todo), f"Tesseract: {it['title']} - page {pno}"))
+                fill()
+        secs = time.time() - t0
+        self.log(f"'{it['title']}': {done_n - fails} pages stored, {fails} failed, "
+                 f"{secs / max(done_n, 1):.1f} s/page wall time")
+        if self.stop.is_set():
+            self.log("Stopped (user request); run again to resume", "WARN")
+
+
+# ----------------------------------------------------------------------------
+# GUI
+# ----------------------------------------------------------------------------
+# ────────────────────────────────────────────────────────────────────────────
+# Embeddings -- Gemini batchEmbedContents -> vec_pages (+ vec_pages_bin)
+# ────────────────────────────────────────────────────────────────────────────
+def open_vec_db(path):
+    """open_db() plus the sqlite-vec extension."""
+    if not VEC_OK:
+        raise sqlite3.OperationalError("sqlite-vec is not installed (pip install sqlite-vec)")
+    db, warns = open_db(path)
+    db.enable_load_extension(True)
+    sqlite_vec.load(db)
+    db.enable_load_extension(False)
+    return db, warns
+
+
+def meta_get(db, key):
+    r = db.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
+    return r[0] if r else None
+
+
+def ensure_vec_table(db, dim, model=None):
+    """Creates vec_pages / vec_pages_bin if missing and records the dimension (and the model, when given --
+    maintenance calls leave the recorded model alone)."""
+    have = meta_get(db, "embed_dim")
+    if have and int(have) != dim:
+        raise ValueError(f"vector size {dim} differs from the index ({have}); rebuild the embeddings")
+    db.execute(f"CREATE VIRTUAL TABLE IF NOT EXISTS vec_pages USING vec0("
+               f"embedding float[{int(dim)}] distance_metric=cosine, book_id integer partition key, "
+               f"chunk_size={VEC_CHUNK})")
+    if dim % 8 == 0:                                    # vec_quantize_binary needs a multiple of 8
+        db.execute(f"CREATE VIRTUAL TABLE IF NOT EXISTS vec_pages_bin USING vec0("
+                   f"embedding bit[{int(dim)}], book_id integer partition key, chunk_size={VEC_CHUNK})")
+    db.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('embed_dim',?)", (str(dim),))
+    if model:
+        db.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('embed_model',?)", (model,))
+
+
+def sync_vec(db):
+    """Safety net, no API calls: (re)creates the 1-bit index from vec_pages and drops bookkeeping rows whose
+    vector is missing, so those pages are embedded again on the next run. -> list of notes to log."""
+    notes = []
+    dim = meta_get(db, "embed_dim")
+    if not dim:
+        return notes
+    try:
+        ensure_vec_table(db, int(dim))                  # also creates vec_pages_bin on older DBs
+    except (ValueError, sqlite3.OperationalError):
+        return notes
+    try:
+        lost = db.execute("DELETE FROM page_embeddings WHERE page_id NOT IN (SELECT rowid FROM vec_pages)").rowcount
+        if lost:
+            notes.append(f"{lost} page(s) had no vector and will be embedded again")
+    except sqlite3.OperationalError:
+        pass
+    try:
+        # Row by row with a bound blob: inside INSERT ... SELECT (with a subquery) sqlite-vec loses the "bit"
+        # subtype of vec_quantize_binary() and refuses the insert, which left this index empty.
+        have = {r[0] for r in db.execute("SELECT rowid FROM vec_pages_bin")}
+        todo = [(r[0], r[1], r[2]) for r in db.execute("SELECT rowid, embedding, book_id FROM vec_pages")
+                if r[0] not in have]
+        for pid, blob, bid in todo:
+            db.execute("INSERT INTO vec_pages_bin(rowid, embedding, book_id) VALUES(?, vec_quantize_binary(?), ?)",
+                       (pid, blob, bid))
+        if todo:
+            notes.append(f"binary index: {len(todo)} vector(s) added")
+    except sqlite3.OperationalError as e:
+        notes.append(f"binary index not filled: {e}")    # e.g. dimension not a multiple of 8
+    return notes
+
+
+def slim_vectors(db):
+    """One-time migration for DBs built before the slim layout, where page_embeddings kept a float32 copy of
+    every vector next to vec_pages. Makes sure vec_pages holds every vector, then rebuilds page_embeddings
+    without that column. Idempotent. -> True if it converted something. Needs sqlite-vec loaded."""
+    cols = [r[1] for r in db.execute("PRAGMA table_info(page_embeddings)")]
+    if "vector" not in cols:
+        return False
+    if not VEC_OK:
+        raise sqlite3.OperationalError("sqlite-vec is required to slim the embeddings table (pip install sqlite-vec)")
+    first = db.execute("SELECT dim FROM page_embeddings LIMIT 1").fetchone()
+    if first:
+        ensure_vec_table(db, int(meta_get(db, "embed_dim") or first[0]))
+        have = {r[0] for r in db.execute("SELECT rowid FROM vec_pages")}
+        for pid, blob, bid in db.execute("SELECT page_id, vector, book_id FROM page_embeddings").fetchall():
+            if pid not in have:
+                db.execute("INSERT INTO vec_pages(rowid, embedding, book_id) VALUES(?,?,?)", (pid, blob, bid))
+        missing = db.execute("SELECT COUNT(*) FROM page_embeddings "
+                             "WHERE page_id NOT IN (SELECT rowid FROM vec_pages)").fetchone()[0]
+        if missing:                                     # never drop the only copy of a vector
+            db.rollback()
+            raise sqlite3.OperationalError(f"{missing} vector(s) could not be moved into vec_pages; "
+                                           "nothing was changed")
+    db.execute("CREATE TABLE page_embeddings_slim(\n"
+               "  page_id INTEGER PRIMARY KEY REFERENCES pages(id) ON DELETE CASCADE,\n"
+               "  book_id INTEGER NOT NULL, model TEXT NOT NULL, dim INTEGER NOT NULL,\n"
+               "  text_hash TEXT, embedded_at TEXT)")
+    db.execute("INSERT INTO page_embeddings_slim SELECT page_id,book_id,model,dim,text_hash,embedded_at "
+               "FROM page_embeddings")
+    db.execute("DROP TABLE page_embeddings")
+    db.execute("ALTER TABLE page_embeddings_slim RENAME TO page_embeddings")
+    db.execute("CREATE INDEX IF NOT EXISTS idx_pe_book ON page_embeddings(book_id)")
+    db.commit()
+    sync_vec(db)
+    db.commit()
+    return True
+
+
+def rechunk_vectors(db):
+    """One-time: recreates vec_pages / vec_pages_bin with the small chunk_size (DBs built with sqlite-vec's
+    default of 1024 reserve ~12 MB per book at 3072 dimensions). Local only, no API calls. All-or-nothing:
+    one transaction, and the vector count is verified before it commits. -> True if it rebuilt them."""
+    r = db.execute("SELECT sql FROM sqlite_master WHERE name='vec_pages'").fetchone()
+    if not r or "chunk_size" in (r[0] or "").lower():
+        return False
+    if not VEC_OK:
+        raise sqlite3.OperationalError("sqlite-vec is required to rebuild the vector tables")
+    dim = meta_get(db, "embed_dim")
+    if not dim:
+        return False
+    db.commit()
+    db.execute("BEGIN")
+    try:
+        db.execute("DROP TABLE IF EXISTS vec_pages_stage")
+        db.execute("CREATE TABLE vec_pages_stage AS "
+                   "SELECT rowid AS pid, embedding AS emb, book_id AS bid FROM vec_pages")
+        total = db.execute("SELECT COUNT(*) FROM vec_pages_stage").fetchone()[0]
+        db.execute("DROP TABLE vec_pages")
+        db.execute("DROP TABLE IF EXISTS vec_pages_bin")
+        ensure_vec_table(db, int(dim))
+        for pid, emb, bid in db.execute("SELECT pid, emb, bid FROM vec_pages_stage ORDER BY bid, pid").fetchall():
+            db.execute("INSERT INTO vec_pages(rowid, embedding, book_id) VALUES(?,?,?)", (pid, emb, bid))
+        if db.execute("SELECT COUNT(*) FROM vec_pages").fetchone()[0] != total:
+            raise sqlite3.OperationalError("vector count mismatch after the rebuild; nothing was changed")
+        db.execute("DROP TABLE vec_pages_stage")
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    sync_vec(db)                                        # refills vec_pages_bin from vec_pages
+    db.commit()
+    return True
+
+
+def slim_database(path, log=print):
+    """One-time shrink of an existing database: word boxes -> compressed layout (done by open_db), duplicate
+    float vectors removed, vector tables re-chunked, raw_response cleared, then checkpoint + VACUUM.
+    No API calls; keep a backup copy first. -> True on success."""
+    if not os.path.isfile(path):
+        log("Database not found: " + path)
+        return False
+    before = os.path.getsize(path)
+    db, _ = open_vec_db(path) if VEC_OK else open_db(path)
+    try:
+        has_old = "vector" in [r[1] for r in db.execute("PRAGMA table_info(page_embeddings)")]
+        if has_old and not VEC_OK:
+            log("sqlite-vec is not installed: the embeddings were left untouched (pip install sqlite-vec).")
+        elif has_old and slim_vectors(db):
+            log("Embeddings: duplicate float copy removed (vec_pages is now the only vector store).")
+        if VEC_OK and rechunk_vectors(db):
+            log(f"vec_pages / vec_pages_bin rebuilt with chunk_size {VEC_CHUNK}.")
+        n = db.execute("UPDATE pages SET raw_response=NULL WHERE raw_response IS NOT NULL").rowcount
+        db.commit()
+        db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        db.execute("VACUUM")
+    finally:
+        db.close()
+    log(f"raw_response cleared on {n} pages; {before / 1048576:.1f} MB -> {os.path.getsize(path) / 1048576:.1f} MB")
+    return True
+
+
+def embed_batch(cfg, texts, key):
+    """-> (vectors, kind, detail); kind is None | 'quota' | 'auth' | 'rejected' | 'transient'."""
+    model = cfg["embed_model"]
+    url = f"{cfg['base_url'].rstrip('/')}/models/{model}:batchEmbedContents"
+    body = {"requests": [{"model": f"models/{model}", "content": {"parts": [{"text": t}]}} for t in texts]}
+    try:
+        r = requests.post(url, json=body, timeout=120,
+                          headers={"x-goog-api-key": key, "Content-Type": "application/json"})
+    except requests.RequestException as e:
+        return None, "transient", str(e)
+    if r.status_code == 200:
+        vecs = [e["values"] for e in r.json().get("embeddings", [])]
+        if len(vecs) != len(texts):
+            return None, "transient", "embedding count mismatch"
+        return vecs, None, ""
+    kind = {429: "quota", 401: "auth", 403: "auth", 400: "rejected"}.get(r.status_code, "transient")
+    return None, kind, f"HTTP {r.status_code}: {r.text[:200]}"
+
+
+def embed_input(row, max_chars):
+    """Contextualised input: book title and heading path in front of the page text."""
+    ctx = " › ".join(x for x in (row["title"], row["h1"], row["h2"], row["h3"]) if x)
+    return (ctx + "\n" + (row["text_norm"] or ""))[:max_chars]
+
+
+def split_keys(text):
+    return [k.strip() for k in (text or "").split(",") if k.strip()]
+
+
+class _AllKeysExhausted(Exception):
+    pass
+
+
+class _EmbedFatal(Exception):
+    pass
+
+
+class _Keys:
+    def __init__(self, keys):
+        self.keys, self.dead, self.i = list(keys), set(), 0
+
+    def current(self):
+        for _ in range(len(self.keys)):
+            if self.i not in self.dead:
+                return self.keys[self.i]
+            self.i = (self.i + 1) % len(self.keys)
+        raise _AllKeysExhausted()
+
+    def exhaust(self):
+        self.dead.add(self.i)
+        self.i = (self.i + 1) % max(1, len(self.keys))
+
+
+class EmbedWorker(threading.Thread):
+    """Embeds every finished page that has no up-to-date vector (resumable: pages are matched by text hash).
+    cfg: db_path, base_url, embed_keys[list], embed_model, embed_batch, embed_sleep, embed_max_chars,
+    embed_min_chars, embed_rebuild."""
+
+    def __init__(self, cfg, ui_q, stop_evt):
+        super().__init__(daemon=True)
+        self.cfg, self.q, self.stop = cfg, ui_q, stop_evt
+        self.db = None
+
+    def log(self, msg, level="INFO"):
+        self.q.put(("log", level, "[Embeddings] " + msg))
+        if self.db is not None:
+            try:
+                self.db.execute("INSERT INTO ocr_log(ts,book_id,pdf_page,level,message) VALUES(?,?,?,?,?)",
+                                (now(), None, None, level, "[Embeddings] " + msg))
+            except sqlite3.Error:
+                pass
+
+    def embed_rotating(self, texts, ks):
+        """Vectors aligned with texts (None for an item Google refuses). Rotates keys on quota/auth errors."""
+        tries = 0
+        while True:
+            if self.stop.is_set():
+                raise InterruptedError()
+            key = ks.current()
+            idx = ks.i
+            vecs, kind, detail = embed_batch(self.cfg, texts, key)
+            if kind is None:
+                return vecs
+            if kind in ("quota", "auth"):
+                ks.exhaust()
+                self.log(f"key #{idx + 1} of {len(ks.keys)} unavailable ({kind}): {detail[:120]}", "WARN")
+                continue
+            if kind == "rejected":
+                if len(texts) == 1:
+                    return [None]
+                mid = len(texts) // 2
+                return self.embed_rotating(texts[:mid], ks) + self.embed_rotating(texts[mid:], ks)
+            tries += 1
+            if tries >= 3:
+                raise _EmbedFatal(detail)
+            self.stop.wait(1.5 * tries)
+
+    def run(self):
+        try:
+            c = self.cfg
+            if not c["embed_keys"]:
+                self.log("no API key: fill 'API keys' in the Embeddings box or the Gemini key above.", "ERROR")
+                return
+            if not os.path.isfile(c["db_path"]):
+                self.log("database not found: " + c["db_path"], "ERROR")
+                return
+            self.db, warns = open_vec_db(c["db_path"])
+            self.db.row_factory = sqlite3.Row
+            for w in warns:
+                self.log(w, "WARN")
+            if slim_vectors(self.db):
+                self.log("old vector layout converted (duplicate float copy removed).")
+            model = c["embed_model"]
+            old_model = meta_get(self.db, "embed_model")
+            if c["embed_rebuild"]:
+                self.db.execute("DROP TABLE IF EXISTS vec_pages")
+                self.db.execute("DROP TABLE IF EXISTS vec_pages_bin")
+                self.db.execute("DELETE FROM page_embeddings")
+                self.db.execute("DELETE FROM meta WHERE key IN ('embed_dim','embed_model')")
+                self.db.commit()
+                self.log("rebuild: existing vectors dropped.", "WARN")
+            elif old_model and old_model != model:
+                self.log(f"the index was built with {old_model} but the model is set to {model}. Use "
+                         f"'Rebuild all (API)' to switch models.", "ERROR")
+                return
+            for note in sync_vec(self.db):
+                self.log(note, "WARN")
+            self.db.commit()
+            have = {r[0]: r[1] for r in self.db.execute("SELECT page_id, text_hash FROM page_embeddings")}
+            rows = self.db.execute("""SELECT p.id, p.book_id, p.text_norm, p.h1, p.h2, p.h3, b.title
+                                      FROM pages p JOIN books b ON b.id = p.book_id
+                                      WHERE p.status = 'done' AND length(p.text_norm) >= ?
+                                      ORDER BY p.book_id, p.pdf_page""", (c["embed_min_chars"],)).fetchall()
+            todo = []
+            for r in rows:
+                h = hashlib.sha1(r["text_norm"].encode("utf-8")).hexdigest()
+                if have.get(r["id"]) != h:
+                    todo.append((r, h))
+            self.log(f"{len(todo)} page(s) to embed, {len(rows) - len(todo)} already up to date; model {model}, "
+                     f"batches of {c['embed_batch']}, {c['embed_sleep']:g}s pause, {len(c['embed_keys'])} key(s).")
+            if not todo:
+                return
+            ks, i, skipped = _Keys(c["embed_keys"]), 0, 0
+            while i < len(todo):
+                if self.stop.is_set():
+                    raise InterruptedError()
+                batch = todo[i:i + c["embed_batch"]]
+                vecs = self.embed_rotating([embed_input(r, c["embed_max_chars"]) for r, _h in batch], ks)
+                good = [(r, h, v) for (r, h), v in zip(batch, vecs) if v]
+                if good:
+                    ensure_vec_table(self.db, len(good[0][2]), model)
+                    stamp = now()
+                    for r, h, v in good:
+                        blob = sqlite_vec.serialize_float32(v)
+                        self.db.execute("INSERT OR REPLACE INTO page_embeddings"
+                                        "(page_id,book_id,model,dim,text_hash,embedded_at) VALUES(?,?,?,?,?,?)",
+                                        (r["id"], r["book_id"], model, len(v), h, stamp))
+                        self.db.execute("DELETE FROM vec_pages WHERE rowid=?", (r["id"],))
+                        self.db.execute("INSERT INTO vec_pages(rowid, embedding, book_id) VALUES(?,?,?)",
+                                        (r["id"], blob, r["book_id"]))
+                        try:
+                            self.db.execute("DELETE FROM vec_pages_bin WHERE rowid=?", (r["id"],))
+                            self.db.execute("INSERT INTO vec_pages_bin(rowid, embedding, book_id) "
+                                            "VALUES(?, vec_quantize_binary(?), ?)", (r["id"], blob, r["book_id"]))
+                        except sqlite3.OperationalError:
+                            pass                        # no binary index (dimension not a multiple of 8)
+                    self.db.commit()
+                i += len(batch)
+                skipped += len(batch) - len(good)
+                self.q.put(("progress", i, len(todo), "Embeddings" + (f" (skipped {skipped})" if skipped else "")))
+                if i < len(todo) and self.stop.wait(c["embed_sleep"]):
+                    raise InterruptedError()
+            self.log(f"done: {len(todo) - skipped} page(s) embedded" +
+                     (f", {skipped} refused by the API" if skipped else "") + ".")
+        except InterruptedError:
+            self.log("stopped; run again to resume.", "WARN")
+        except _AllKeysExhausted:
+            self.log("all API keys are exhausted for now (quota or invalid); run again later to resume.", "WARN")
+        except (_EmbedFatal, ValueError, sqlite3.Error) as e:
+            self.log(f"{e}", "ERROR")
+        except Exception:
+            self.log(traceback.format_exc(), "ERROR")
+        finally:
+            if self.db is not None:
+                try:
+                    self.db.commit()
+                    self.db.close()
+                except sqlite3.Error:
+                    pass
+            self.q.put(("done", "embed"))
+
+
+QUEUE_COLS = ("title", "author", "volume", "toc", "kind", "tocsrc", "volmap", "pair")   # Treeview value order
+
+
+class App:
+    def __init__(self):
+        self.dnd = None                      # 'tkdnd' | 'windnd' | None (drag & drop backend actually in use)
+        self.root = None
+        if TkinterDnD is not None:
+            try:
+                self.root = TkinterDnD.Tk()
+                self.dnd = "tkdnd"
+            except Exception:                # tkdnd native library did not load: drop the half-made window
+                stray = getattr(tk, "_default_root", None)
+                if stray is not None:
+                    try:
+                        stray.destroy()
+                    except Exception:
+                        pass
+                self.root = None
+        if self.root is None:
+            self.root = tk.Tk()
+            if windnd is not None:
+                self.dnd = "windnd"
+        self.root.title("Gemini OCR Pipeline")
+        self.root.geometry("980x920")
+        self.apply_theme()
+        self.q = queue.Queue()
+        self.worker = None
+        self.stop_evt = threading.Event()
+        self.chain_files = None   # queued files for a Tesseract pass after the Gemini pass
+        self.chain_embed = None   # embeddings config to run after the Gemini / Tesseract pass
+        cfg = self.load_cfg()
+
+        def sv(k, d):
+            return tk.StringVar(value=str(cfg.get(k, d)))
+
+        self.v_key = tk.StringVar(value=cfg.get("api_key") or os.environ.get("GEMINI_API_KEY", ""))
+        self.v_remember = tk.BooleanVar(value=bool(cfg.get("api_key") or cfg.get("embed_keys")))
+        self.v_url = sv("base_url", DEFAULT_URL)
+        self.v_model = sv("model", "gemini-2.5-flash")
+        self.v_db = sv("db_path", os.path.join(APP_DIR, "ocr_library.db"))
+        self.v_dpi = sv("dpi", 200)
+        self.v_delay = sv("delay", 6)
+        self.v_retries = sv("retries", 4)
+        self.v_think = sv("think", "")
+        self.v_imgfmt = sv("img_fmt", "png")
+        self.v_workers = sv("workers", 3)
+        self.v_maxtok = sv("max_tokens", 8192)
+        self.v_start = sv("start", "")
+        self.v_end = sv("end", "")
+        self.v_cap = sv("cap", 0)
+        # Tesseract pass
+        self.v_tpath = sv("tess_path", "")
+        self.v_tdata = sv("tess_data", "")
+        self.v_tlang = sv("tess_lang", "ara")
+        self.v_tdpi = sv("tess_dpi", 200)
+        self.v_tpsm = sv("tess_psm", 3)
+        self.v_tworkers = sv("tess_workers", max(1, min(3, (os.cpu_count() or 2) - 1)))
+        self.v_tforce = tk.BooleanVar(value=False)
+        self.v_tafter = tk.BooleanVar(value=bool(cfg.get("tess_after", False)))
+        # Embeddings
+        self.v_ekeys = tk.StringVar(value=cfg.get("embed_keys", ""))
+        self.v_emodel = sv("embed_model", "gemini-embedding-2")
+        self.v_ebatch = sv("embed_batch", 100)
+        self.v_esleep = sv("embed_sleep", 60)
+        self.v_emax = sv("embed_max_chars", 4000)
+        self.v_emin = sv("embed_min_chars", 40)
+        self.v_eafter = tk.BooleanVar(value=bool(cfg.get("embed_after", False)))
+        self.prompt_text = cfg["prompt"] if (cfg.get("prompt") and cfg.get("prompt_rev") == PROMPT_REV) else DEFAULT_PROMPT
+        self.build()
+        self.setup_dnd()
+        self.restore_files(cfg.get("files"))
+        self.root.protocol("WM_DELETE_WINDOW", self.on_close)
+        self.root.after(150, self.poll)
+
+    # -- theme (cosmetic only): teal + orange ---------------------------------
+    def apply_theme(self):
+        bg, panel = "#eef7f6", "#ffffff"
+        teal_d, teal, teal_l = "#0b5d5e", "#14919b", "#bfe6e4"
+        or_d, orange, or_l = "#c2570c", "#f28c28", "#ffd9b0"
+        r = self.root
+        r.configure(bg=bg)
+        s = ttk.Style(r)
+        try:
+            s.theme_use("clam")
+        except tk.TclError:
+            pass
+        s.configure(".", background=bg, foreground="#12383a", font=("Segoe UI", 9))
+        s.configure("TFrame", background=bg)
+        s.configure("TLabel", background=bg, foreground="#12383a")
+        s.configure("TLabelframe", background=bg, bordercolor=teal, relief="solid")
+        s.configure("TLabelframe.Label", background=bg, foreground=teal_d, font=("Segoe UI", 9, "bold"))
+        s.configure("TButton", background=teal, foreground="#ffffff", bordercolor=teal_d,
+                    focuscolor=orange, padding=(10, 4))
+        s.map("TButton", background=[("disabled", "#b5cfce"), ("pressed", or_d), ("active", orange)],
+              foreground=[("disabled", "#6f8c8b")])
+        s.configure("TEntry", fieldbackground=panel, bordercolor=teal_l, lightcolor=teal_l,
+                    darkcolor=teal_l, insertcolor=teal_d)
+        s.map("TEntry", bordercolor=[("focus", orange)], lightcolor=[("focus", orange)])
+        s.configure("TCheckbutton", background=bg, foreground="#12383a")
+        s.map("TCheckbutton", background=[("active", bg)], indicatorcolor=[("selected", orange)])
+        s.configure("Treeview", background=panel, fieldbackground=panel, foreground="#12383a",
+                    bordercolor=teal_l, rowheight=22)
+        s.map("Treeview", background=[("selected", orange)], foreground=[("selected", "#ffffff")])
+        s.configure("Treeview.Heading", background=teal_d, foreground="#ffffff", relief="flat",
+                    font=("Segoe UI", 9, "bold"))
+        s.map("Treeview.Heading", background=[("active", teal)])
+        s.configure("Horizontal.TProgressbar", background=orange, troughcolor=teal_l,
+                    bordercolor=teal, lightcolor=orange, darkcolor=or_d)
+        s.configure("Vertical.TScrollbar", background=teal, troughcolor=teal_l, bordercolor=teal_l,
+                    arrowcolor="#ffffff")
+        self._txt_style = {"background": "#fbfefd", "foreground": "#12383a", "insertbackground": teal_d,
+                           "selectbackground": or_l, "selectforeground": "#12383a",
+                           "highlightthickness": 1, "highlightbackground": teal_l,
+                           "highlightcolor": orange, "relief": "flat"}
+
+    # -- layout --------------------------------------------------------------
+    def build(self):
+        r = self.root
+        pad = {"padx": 6, "pady": 3}
+
+        f = ttk.LabelFrame(r, text="Gemini")
+        f.pack(fill="x", **pad)
+        f.columnconfigure(1, weight=1)
+        ttk.Label(f, text="API key").grid(row=0, column=0, sticky="w", **pad)
+        ttk.Entry(f, textvariable=self.v_key, show="•").grid(row=0, column=1, sticky="ew", **pad)
+        ttk.Checkbutton(f, text="Remember key (plain text in config)", variable=self.v_remember
+                        ).grid(row=0, column=2, sticky="w", **pad)
+        ttk.Label(f, text="Base URL").grid(row=1, column=0, sticky="w", **pad)
+        ttk.Entry(f, textvariable=self.v_url).grid(row=1, column=1, columnspan=2, sticky="ew", **pad)
+        ttk.Label(f, text="Model").grid(row=2, column=0, sticky="w", **pad)
+        ttk.Entry(f, textvariable=self.v_model).grid(row=2, column=1, sticky="ew", **pad)
+        ttk.Button(f, text="Test connection", command=self.test_conn).grid(row=2, column=2, **pad)
+
+        f = ttk.LabelFrame(r, text="PDF books (queue - processed top to bottom; drop PDFs or folders here)")
+        f.pack(fill="both", **pad)
+        self.queue_frame = f
+        self.tree = ttk.Treeview(f, columns=QUEUE_COLS, show="tree headings", height=5)
+        self.tree.heading("#0", text="File", anchor="w")
+        heads = {"toc": "TOC pages", "tocsrc": "TOC from", "volmap": "Vol map", "pair": "Pair order"}
+        for col, w in (("title", 200), ("author", 120), ("volume", 55), ("toc", 75), ("kind", 60),
+                       ("tocsrc", 110), ("volmap", 90), ("pair", 70)):
+            self.tree.heading(col, text=heads.get(col, col.capitalize()), anchor="w")
+            self.tree.column(col, width=w)
+        self.tree.column("#0", width=210)
+        self.tree.pack(side="left", fill="both", expand=True, **pad)
+        b = ttk.Frame(f)
+        b.pack(side="right", fill="y")
+        ttk.Button(b, text="Add PDFs...", command=self.add_files).pack(fill="x", **pad)
+        ttk.Button(b, text="Move up", command=lambda: self.move_selected(-1)).pack(fill="x", **pad)
+        ttk.Button(b, text="Move down", command=lambda: self.move_selected(1)).pack(fill="x", **pad)
+        ttk.Button(b, text="Edit metadata", command=self.edit_meta).pack(fill="x", **pad)
+        ttk.Button(b, text="Remove", command=self.remove_files).pack(fill="x", **pad)
+
+        f = ttk.LabelFrame(r, text="Output database & options")
+        f.pack(fill="x", **pad)
+        f.columnconfigure(1, weight=1)
+        ttk.Label(f, text="SQLite file").grid(row=0, column=0, sticky="w", **pad)
+        ttk.Entry(f, textvariable=self.v_db).grid(row=0, column=1, columnspan=7, sticky="ew", **pad)
+        ttk.Button(f, text="Browse...", command=self.browse_db).grid(row=0, column=8, **pad)
+        ttk.Button(f, text="Re-normalize DB", command=self.renormalize).grid(row=0, column=9, **pad)
+        ttk.Button(f, text="Slim DB", command=self.slim).grid(row=0, column=10, **pad)
+        ttk.Button(f, text="Relink PDFs", command=self.relink_pdfs).grid(row=0, column=11, **pad)
+        opts = (("DPI", self.v_dpi), ("Delay (s)", self.v_delay), ("Retries", self.v_retries),
+                ("Thinking", self.v_think), ("Workers", self.v_workers), ("Image (png/jpeg)", self.v_imgfmt),
+                ("Max out tokens", self.v_maxtok), ("From page", self.v_start), ("To page", self.v_end),
+                ("Session cap (0=none)", self.v_cap))
+        row = ttk.Frame(f)
+        row.grid(row=1, column=0, columnspan=9, sticky="w")
+        for i, (lbl, var) in enumerate(opts):
+            r_, c_ = divmod(i, 6)                  # wrap to a second row so nothing is cut off
+            ttk.Label(row, text=lbl).grid(row=r_, column=2 * c_, sticky="e", padx=(8, 2), pady=3)
+            ttk.Entry(row, textvariable=var, width=7).grid(row=r_, column=2 * c_ + 1, pady=3)
+
+        f = ttk.LabelFrame(r, text="Tesseract word boxes (search-hit highlighting; uses 'From/To page')")
+        f.pack(fill="x", **pad)
+        f.columnconfigure(1, weight=1)
+        ttk.Label(f, text="tesseract.exe").grid(row=0, column=0, sticky="w", **pad)
+        ttk.Entry(f, textvariable=self.v_tpath).grid(row=0, column=1, sticky="ew", **pad)
+        ttk.Button(f, text="Browse...", command=self.browse_tess).grid(row=0, column=2, **pad)
+        ttk.Label(f, text="(blank = PATH / Program Files)").grid(row=0, column=3, sticky="w", **pad)
+        row = ttk.Frame(f)
+        row.grid(row=1, column=0, columnspan=4, sticky="w")
+        for i, (lbl, var, w) in enumerate((("Lang", self.v_tlang, 8), ("DPI", self.v_tdpi, 5),
+                                            ("PSM", self.v_tpsm, 4), ("Workers", self.v_tworkers, 4),
+                                            ("tessdata dir (optional)", self.v_tdata, 28))):
+            ttk.Label(row, text=lbl).grid(row=0, column=2 * i, sticky="e", padx=(8, 2), pady=3)
+            ttk.Entry(row, textvariable=var, width=w).grid(row=0, column=2 * i + 1, pady=3)
+        row2 = ttk.Frame(f)
+        row2.grid(row=2, column=0, columnspan=4, sticky="w")
+        ttk.Checkbutton(row2, text="Redo pages that already have boxes", variable=self.v_tforce
+                        ).pack(side="left", **pad)
+        ttk.Checkbutton(row2, text="Run automatically after Start / Resume", variable=self.v_tafter
+                        ).pack(side="left", **pad)
+        self.btn_tess = ttk.Button(row2, text="Run Tesseract pass", command=self.start_tess)
+        self.btn_tess.pack(side="left", **pad)
+
+        f = ttk.LabelFrame(r, text="Embeddings (semantic-search vectors; covers every finished page in the database)")
+        f.pack(fill="x", **pad)
+        f.columnconfigure(1, weight=1)
+        ttk.Label(f, text="API keys").grid(row=0, column=0, sticky="w", **pad)
+        ttk.Entry(f, textvariable=self.v_ekeys, show="•").grid(row=0, column=1, sticky="ew", **pad)
+        ttk.Label(f, text="comma-separated, rotated on quota errors (blank = the Gemini key above)"
+                  ).grid(row=0, column=2, sticky="w", **pad)
+        row = ttk.Frame(f)
+        row.grid(row=1, column=0, columnspan=3, sticky="w")
+        for i, (lbl, var, w) in enumerate((("Model", self.v_emodel, 20), ("Batch (max 100)", self.v_ebatch, 5),
+                                            ("Pause (s)", self.v_esleep, 5), ("Max chars", self.v_emax, 6),
+                                            ("Min chars", self.v_emin, 5))):
+            ttk.Label(row, text=lbl).grid(row=0, column=2 * i, sticky="e", padx=(8, 2), pady=3)
+            ttk.Entry(row, textvariable=var, width=w).grid(row=0, column=2 * i + 1, pady=3)
+        row2 = ttk.Frame(f)
+        row2.grid(row=2, column=0, columnspan=3, sticky="w")
+        ttk.Checkbutton(row2, text="Run automatically after the OCR / Tesseract pass", variable=self.v_eafter
+                        ).pack(side="left", **pad)
+        self.btn_embed = ttk.Button(row2, text="Run embeddings", command=self.start_embed)
+        self.btn_embed.pack(side="left", **pad)
+        self.btn_rebuild = ttk.Button(row2, text="Rebuild all (API)", command=lambda: self.start_embed(rebuild=True))
+        self.btn_rebuild.pack(side="left", **pad)
+
+        f = ttk.LabelFrame(r, text="OCR prompt (editable)")
+        f.pack(fill="x", **pad)
+        self.txt_prompt = scrolledtext.ScrolledText(f, height=6, wrap="word", **self._txt_style)
+        self.txt_prompt.insert("1.0", self.prompt_text)
+        self.txt_prompt.pack(fill="x", padx=6, pady=3)
+        ttk.Button(f, text="Reset prompt", command=self.reset_prompt).pack(anchor="e", padx=6, pady=3)
+
+        f = ttk.Frame(r)
+        f.pack(fill="x", **pad)
+        self.btn_start = ttk.Button(f, text="Start / Resume", command=self.start)
+        self.btn_start.pack(side="left", **pad)
+        self.btn_stop = ttk.Button(f, text="Stop", command=self.stop, state="disabled")
+        self.btn_stop.pack(side="left", **pad)
+        self.bar = ttk.Progressbar(f, mode="determinate")
+        self.bar.pack(side="left", fill="x", expand=True, **pad)
+        self.lbl = ttk.Label(f, text="Idle", width=48, anchor="w")
+        self.lbl.pack(side="left", **pad)
+
+        f = ttk.LabelFrame(r, text="Log")
+        f.pack(fill="both", expand=True, **pad)
+        self.log_win = self.log_big = None
+        ttk.Button(f, text="Pop out log", command=self.pop_log).pack(anchor="e", padx=6, pady=(2, 0))
+        self.log_box = scrolledtext.ScrolledText(f, height=12, state="disabled", wrap="word", **self._txt_style)
+        self.log_box.pack(fill="both", expand=True, padx=6, pady=3)
+        self.log_box.tag_config("INFO", foreground="#0b5d5e")
+        self.log_box.tag_config("WARN", foreground="#c2570c")
+        self.log_box.tag_config("ERROR", foreground="#b3261e", background="#ffe9d6")
+
+    def pop_log(self):
+        """Separate, freely resizable window that mirrors the log (history + live)."""
+        if self.log_win is not None and self.log_win.winfo_exists():
+            self.log_win.lift()
+            return
+        w = self.log_win = tk.Toplevel(self.root)
+        w.title("OCR log")
+        w.geometry("1100x700")
+        box = self.log_big = scrolledtext.ScrolledText(w, state="normal", wrap="word", **self._txt_style)
+        box.pack(fill="both", expand=True)
+        for tag, kw in (("INFO", {"foreground": "#0b5d5e"}), ("WARN", {"foreground": "#c2570c"}),
+                        ("ERROR", {"foreground": "#b3261e", "background": "#ffe9d6"})):
+            box.tag_config(tag, **kw)
+        for line in self.log_box.get("1.0", "end-1c").split("\n"):
+            m = re.match(r"\[[\d:]+\] (INFO|WARN|ERROR)", line)
+            box.insert("end", line + "\n", m.group(1) if m else "INFO")
+        box.see("end")
+        box.config(state="disabled")
+
+        def closed():
+            self.log_big = self.log_win = None
+            w.destroy()
+        w.protocol("WM_DELETE_WINDOW", closed)
+
+    # -- drag & drop ---------------------------------------------------------
+    def setup_dnd(self):
+        if self.dnd == "tkdnd":
+            for w in (self.root, self.queue_frame, self.tree):
+                try:
+                    w.drop_target_register(DND_FILES)
+                    w.dnd_bind("<<Drop>>", self.on_drop)
+                except Exception as e:
+                    self.dnd = None
+                    self.ui_log("WARN", f"Drag & drop (tkinterdnd2) could not be enabled: {e}")
+                    break
+        elif self.dnd == "windnd":
+            try:
+                windnd.hook_dropfiles(self.root, func=self.on_drop_win, force_unicode=True)
+            except Exception as e:
+                self.dnd = None
+                self.ui_log("WARN", f"Drag & drop (windnd) could not be enabled: {e}")
+        if self.dnd is None:
+            self.ui_log("INFO", "Drag & drop is off (optional: pip install tkinterdnd2, or windnd on Windows).")
+
+    def on_drop(self, event):                           # tkinterdnd2: event.data is a Tcl list of paths
+        self.add_paths(self.root.tk.splitlist(event.data))
+        return event.action
+
+    def on_drop_win(self, files):                       # windnd: list of str (or bytes)
+        enc = sys.getfilesystemencoding() or "utf-8"
+        self.add_paths([f.decode(enc, "replace") if isinstance(f, bytes) else f for f in files])
+
+    # -- helpers -------------------------------------------------------------
+    def load_cfg(self):
+        try:
+            with open(CFG_PATH, encoding="utf-8") as f:
+                return json.load(f)
+        except (OSError, ValueError):
+            return {}
+
+    def save_cfg(self, cfg):
+        old = self.load_cfg()
+        data = {k: cfg[k] for k in ("base_url", "model", "db_path", "dpi", "delay", "retries",
+                                    "max_tokens", "cap", "prompt", "think", "workers", "img_fmt") if k in cfg}
+        for k in ("base_url", "model", "dpi", "delay", "retries", "max_tokens", "cap", "prompt", "think", "workers", "img_fmt"):
+            if k not in data and k in old:
+                data[k] = old[k]           # a Tesseract-only run must not wipe the Gemini settings
+        for k in ("tess_path", "tess_data", "tess_lang", "tess_dpi", "tess_psm", "tess_workers"):
+            if k in cfg:
+                data[k] = cfg[k]
+            elif k in old:
+                data[k] = old[k]
+        data["tess_after"] = bool(self.v_tafter.get())
+        self.put_embed_fields(data)
+        data["start"], data["end"] = self.v_start.get(), self.v_end.get()
+        data["prompt_rev"] = PROMPT_REV
+        data["files"] = self.queued_files()          # remembered between sessions
+        if "api_key" in cfg:
+            data["api_key"] = cfg["api_key"] if self.v_remember.get() else ""
+        else:
+            data["api_key"] = old.get("api_key", "") if self.v_remember.get() else ""
+        try:
+            with open(CFG_PATH, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+        except OSError:
+            pass
+
+    def put_embed_fields(self, data):
+        """Writes the Embeddings settings (read straight from the window) into a config dict."""
+        for k, var in (("embed_model", self.v_emodel), ("embed_batch", self.v_ebatch), ("embed_sleep", self.v_esleep),
+                       ("embed_max_chars", self.v_emax), ("embed_min_chars", self.v_emin)):
+            data[k] = var.get()
+        data["embed_after"] = bool(self.v_eafter.get())
+        data["embed_keys"] = self.v_ekeys.get() if self.v_remember.get() else ""
+
+    def save_embed_cfg(self):
+        data = self.load_cfg()
+        self.put_embed_fields(data)
+        try:
+            with open(CFG_PATH, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+        except OSError:
+            pass
+
+    def save_files(self):
+        """Remember the queued PDFs (path + title/author/volume/TOC/...) without touching other settings."""
+        data = self.load_cfg()
+        data["files"] = self.queued_files()
+        try:
+            with open(CFG_PATH, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+        except OSError:
+            pass
+
+    def has_path(self, p):
+        key = os.path.normcase(os.path.normpath(p))
+        return any(os.path.normcase(os.path.normpath(i)) == key for i in self.tree.get_children())
+
+    def insert_pdf(self, p, title=None, author="", volume="", toc="", kind="book", tocsrc="", volmap="", pair="auto"):
+        """Adds one PDF to the queue unless it is already there. -> True if added."""
+        if self.has_path(p):
+            return False
+        self.tree.insert("", "end", iid=p, text=os.path.basename(p),
+                         values=(title if title is not None else os.path.splitext(os.path.basename(p))[0],
+                                 author, volume, toc, norm_kind(kind), tocsrc, volmap, norm_pair(pair)))
+        return True
+
+    def restore_files(self, saved):
+        missing = 0
+        for it in saved or []:
+            p = it.get("path") if isinstance(it, dict) else None
+            if not p:
+                continue
+            if not os.path.isfile(p):
+                missing += 1
+                continue
+            self.insert_pdf(os.path.normpath(p), it.get("title", ""), it.get("author", ""), it.get("volume", ""),
+                            it.get("toc", ""), it.get("kind"), os.path.basename(str(it.get("toc_src") or "")),
+                            it.get("volmap", ""), it.get("pair"))
+        if missing:
+            self.ui_log("WARN", f"{missing} remembered PDF(s) no longer exist and were dropped from the list.")
+
+    def on_close(self):
+        self.save_files()
+        self.root.destroy()
+
+    def get_tess_cfg(self):
+        try:
+            def opt_int(v):
+                v = v.get().strip()
+                return int(v) if v else None
+            cfg = {
+                "db_path": self.v_db.get().strip(),
+                "start": opt_int(self.v_start),
+                "end": opt_int(self.v_end),
+                "tess_path": self.v_tpath.get().strip(),
+                "tess_data": self.v_tdata.get().strip(),
+                "tess_lang": self.v_tlang.get().strip() or "ara",
+                "tess_dpi": int(self.v_tdpi.get()),
+                "tess_psm": int(self.v_tpsm.get()),
+                "tess_workers": int(self.v_tworkers.get()),
+                "tess_force": bool(self.v_tforce.get()),
+            }
+        except ValueError:
+            messagebox.showerror("Invalid input", "Check the Tesseract numeric fields (DPI, PSM, workers, pages).")
+            return None
+        if not cfg["db_path"]:
+            messagebox.showerror("Missing input", "SQLite file is required.")
+            return None
+        if not 72 <= cfg["tess_dpi"] <= 400:
+            messagebox.showerror("Invalid input", "Tesseract DPI must be between 72 and 400 (200 recommended).")
+            return None
+        return cfg
+
+    def get_embed_cfg(self, rebuild=False):
+        try:
+            cfg = {
+                "db_path": self.v_db.get().strip(),
+                "base_url": self.v_url.get().strip() or DEFAULT_URL,
+                "embed_model": self.v_emodel.get().strip().replace("models/", ""),
+                "embed_batch": min(max(int(self.v_ebatch.get()), 1), 100),
+                "embed_sleep": max(float(self.v_esleep.get()), 0.0),
+                "embed_max_chars": max(int(self.v_emax.get()), 200),
+                "embed_min_chars": max(int(self.v_emin.get()), 0),
+                "embed_rebuild": bool(rebuild),
+            }
+        except ValueError:
+            messagebox.showerror("Invalid input", "Check the Embeddings numeric fields (batch, pause, chars).")
+            return None
+        cfg["embed_keys"] = split_keys(self.v_ekeys.get()) or split_keys(self.v_key.get())
+        for k, label in (("db_path", "SQLite file"), ("embed_model", "Embedding model"), ("embed_keys", "API key")):
+            if not cfg[k]:
+                messagebox.showerror("Missing input", f"{label} is required.")
+                return None
+        return cfg
+
+    def get_cfg(self):
+        try:
+            def opt_int(v):
+                v = v.get().strip()
+                return int(v) if v else None
+            cfg = {
+                "api_key": self.v_key.get().strip(),
+                "base_url": self.v_url.get().strip(),
+                "model": self.v_model.get().strip().replace("models/", ""),
+                "db_path": self.v_db.get().strip(),
+                "dpi": int(self.v_dpi.get()),
+                "delay": float(self.v_delay.get()),
+                "retries": int(self.v_retries.get()),
+                "think": self.v_think.get().strip().lower(),
+                "img_fmt": self.v_imgfmt.get().strip().lower() or "png",
+                "workers": max(1, min(int(self.v_workers.get() or 1), 8)),
+                "max_tokens": int(self.v_maxtok.get()),
+                "start": opt_int(self.v_start),
+                "end": opt_int(self.v_end),
+                "cap": int(self.v_cap.get() or 0),
+                "prompt": self.txt_prompt.get("1.0", "end").strip(),
+            }
+        except ValueError:
+            messagebox.showerror("Invalid input", "Check the numeric fields (DPI, delay, retries, pages...).")
+            return None
+        for k, label in (("api_key", "API key"), ("base_url", "Base URL"), ("model", "Model"),
+                         ("db_path", "SQLite file"), ("prompt", "Prompt")):
+            if not cfg[k]:
+                messagebox.showerror("Missing input", f"{label} is required.")
+                return None
+        return cfg
+
+    def ui_log(self, level, msg):
+        self.log_box.config(state="normal")
+        self.log_box.insert("end", f"[{datetime.now():%H:%M:%S}] {level:<5} {msg}\n", level)
+        self.log_box.see("end")
+        self.log_box.config(state="disabled")
+        if self.log_big is not None:
+            try:
+                self.log_big.config(state="normal")
+                self.log_big.insert("end", f"[{datetime.now():%H:%M:%S}] {level:<5} {msg}\n", level)
+                self.log_big.see("end")
+                self.log_big.config(state="disabled")
+            except tk.TclError:
+                self.log_big = None
+
+    def row_values(self, iid):
+        v = [str(x) for x in self.tree.item(iid, "values")]
+        return v + [""] * (len(QUEUE_COLS) - len(v))
+
+    def resolve_src(self, name, self_iid):
+        """'TOC from' shows only a file name; this finds the queued item (an Index one first) it refers to."""
+        if not name:
+            return ""
+        base = os.path.basename(name).lower()
+        cands = [i for i in self.tree.get_children()
+                 if i != self_iid and os.path.basename(i).lower() == base]
+        cands.sort(key=lambda i: norm_kind(self.row_values(i)[4]) != "index")
+        return cands[0] if cands else ""
+
+    def queued_files(self):
+        """Queue in display order (this is the processing order)."""
+        out = []
+        for iid in self.tree.get_children():
+            v = self.row_values(iid)
+            out.append({"path": iid, "title": v[0] or os.path.basename(iid), "author": v[1], "volume": v[2],
+                        "toc": v[3], "kind": norm_kind(v[4]),
+                        "toc_src": self.resolve_src(v[5], iid) or v[5],    # path of the index volume (or the typed name)
+                        "volmap": v[6], "pair": norm_pair(v[7])})
+        return out
+
+    def set_busy(self, busy):
+        self.btn_start.config(state="disabled" if busy else "normal")
+        self.btn_tess.config(state="disabled" if busy else "normal")
+        self.btn_embed.config(state="disabled" if busy else "normal")
+        self.btn_rebuild.config(state="disabled" if busy else "normal")
+        self.btn_stop.config(state="normal" if busy else "disabled")
+
+    # -- actions -------------------------------------------------------------
+    def add_paths(self, paths):
+        """PDFs and folders (one level) from drag & drop or the file dialog; natural order (vol 2 before vol 10)."""
+        found = []
+        for p in paths:
+            p = os.path.normpath(str(p))
+            if os.path.isdir(p):
+                try:
+                    found += [os.path.join(p, f) for f in os.listdir(p) if f.lower().endswith(".pdf")]
+                except OSError:
+                    pass
+            elif p.lower().endswith(".pdf") and os.path.isfile(p):
+                found.append(p)
+        added = 0
+        for p in sorted(found, key=natural_key):
+            if self.insert_pdf(p):
+                added += 1
+        if added:
+            self.save_files()
+            self.ui_log("INFO", f"Added {added} PDF(s) to the queue.")
+        elif paths:
+            self.ui_log("WARN", "Nothing added (no new PDF files in the dropped/selected items).")
+
+    def add_files(self):
+        self.add_paths(filedialog.askopenfilenames(filetypes=[("PDF", "*.pdf")]))
+
+    def move_selected(self, d):
+        """Move the selected queue rows one step up (d=-1) or down (d=+1)."""
+        kids = list(self.tree.get_children())
+        sel = set(self.tree.selection())
+        idx = sorted(kids.index(s) for s in sel if s in kids)
+        if not idx:
+            return
+        if (d < 0 and idx[0] == 0) or (d > 0 and idx[-1] == len(kids) - 1):
+            return
+        for i in (idx if d < 0 else reversed(idx)):
+            self.tree.move(kids[i], "", i + d)
+        self.save_files()
+
+    def edit_meta(self):
+        for iid in self.tree.selection():
+            t, a, v, tc, kind, src, vmap, pair = self.row_values(iid)[:8]
+            kind = norm_kind(kind)
+            t = simpledialog.askstring("Title", "Book title:", initialvalue=t, parent=self.root)
+            if t is None:
+                continue
+            a = simpledialog.askstring("Author", "Author:", initialvalue=a, parent=self.root) or ""
+            v = simpledialog.askstring("Volume", "Volume number (optional; needed when this volume takes its "
+                                       "TOC from a shared index volume):", initialvalue=v, parent=self.root) or ""
+            kind = self.ask_kind(kind)
+            if kind == "index":
+                tc = simpledialog.askstring("Index pages", "Pages of this PDF that hold the index / TOC entries, "
+                                            "e.g. 5-300 (blank = the whole PDF):",
+                                            initialvalue=tc, parent=self.root) or ""
+                vmap = simpledialog.askstring(
+                    "Volume map", "Optional. Only for entries whose volume is not printed in the index: printed-page "
+                    "ranges per volume, e.g. 1-320:1, 321-650:2 (blank = none):",
+                    initialvalue=vmap, parent=self.root) or ""
+                pair = self.ask_pair(pair)
+                src = ""
+            else:
+                tc = simpledialog.askstring("TOC pages", "Table-of-contents pages inside THIS PDF, e.g. 6-12 "
+                                            "(blank = none):", initialvalue=tc, parent=self.root) or ""
+                src = self.ask_toc_source(src, iid)
+                vmap, pair = "", "auto"
+            self.tree.item(iid, values=(t, a, v, tc, kind, src, vmap, norm_pair(pair)))
+        self.save_files()
+
+    def ask_kind(self, current):
+        """Small modal Book/Article/Index chooser (Cancel keeps the current value)."""
+        dlg = tk.Toplevel(self.root)
+        dlg.title("Kind")
+        dlg.transient(self.root)
+        dlg.resizable(False, False)
+        var = tk.StringVar(value=norm_kind(current))
+        ttk.Label(dlg, text="This PDF is a:").pack(anchor="w", padx=14, pady=(12, 4))
+        ttk.Radiobutton(dlg, text="Book", variable=var, value="book").pack(anchor="w", padx=24)
+        ttk.Radiobutton(dlg, text="Article", variable=var, value="article").pack(anchor="w", padx=24)
+        ttk.Radiobutton(dlg, text="Index / TOC volume (shared by other volumes)", variable=var, value="index"
+                        ).pack(anchor="w", padx=24)
+        out = {"v": norm_kind(current)}
+
+        def ok():
+            out["v"] = var.get()
+            dlg.destroy()
+        row = ttk.Frame(dlg)
+        row.pack(fill="x", padx=14, pady=12)
+        ttk.Button(row, text="OK", command=ok).pack(side="right")
+        ttk.Button(row, text="Cancel", command=dlg.destroy).pack(side="right", padx=6)
+        dlg.protocol("WM_DELETE_WINDOW", dlg.destroy)
+        dlg.bind("<Return>", lambda e: ok())
+        dlg.bind("<Escape>", lambda e: dlg.destroy())
+        dlg.grab_set()
+        dlg.wait_window()
+        return out["v"]
+
+    def ask_pair(self, current):
+        """Modal chooser for how 'a/b' pairs are read in an index (Cancel keeps the current value)."""
+        dlg = tk.Toplevel(self.root)
+        dlg.title("Pair order")
+        dlg.transient(self.root)
+        dlg.resizable(False, False)
+        var = tk.StringVar(value=norm_pair(current))
+        ttk.Label(dlg, text="In this index, entries show a pair like 290/1. Which number is the volume?"
+                  ).pack(anchor="w", padx=14, pady=(12, 4))
+        for val, txt in (("auto", "Auto (decide from the index itself)"),
+                         ("vol", "Volume is the number on the RIGHT (read first)"),
+                         ("page", "Volume is the number on the LEFT")):
+            ttk.Radiobutton(dlg, text=txt, variable=var, value=val).pack(anchor="w", padx=24)
+        out = {"v": norm_pair(current)}
+
+        def ok():
+            out["v"] = var.get()
+            dlg.destroy()
+        row = ttk.Frame(dlg)
+        row.pack(fill="x", padx=14, pady=12)
+        ttk.Button(row, text="OK", command=ok).pack(side="right")
+        ttk.Button(row, text="Cancel", command=dlg.destroy).pack(side="right", padx=6)
+        dlg.protocol("WM_DELETE_WINDOW", dlg.destroy)
+        dlg.bind("<Return>", lambda e: ok())
+        dlg.bind("<Escape>", lambda e: dlg.destroy())
+        dlg.grab_set()
+        dlg.wait_window()
+        return out["v"]
+
+    def ask_toc_source(self, current, self_iid):
+        """Modal chooser: which queued Index volume this book takes its TOC from. -> file name ('' = none).
+        Returns the current value untouched when no Index volume is queued (or on Cancel)."""
+        cands = [i for i in self.tree.get_children()
+                 if i != self_iid and norm_kind(self.row_values(i)[4]) == "index"]
+        if not cands:
+            return current
+        labels = ["(none)"] + [f"{self.row_values(i)[0] or os.path.basename(i)}  -  {os.path.basename(i)}"
+                               for i in cands]
+        names = [""] + [os.path.basename(i) for i in cands]
+        dlg = tk.Toplevel(self.root)
+        dlg.title("TOC from")
+        dlg.transient(self.root)
+        dlg.resizable(False, False)
+        ttk.Label(dlg, text="Take this volume's table of contents from the index volume:"
+                  ).pack(anchor="w", padx=14, pady=(12, 4))
+        cb = ttk.Combobox(dlg, values=labels, state="readonly", width=64)
+        cb.current(names.index(current) if current in names else 0)
+        cb.pack(padx=14, pady=4)
+        out = {"v": current}
+
+        def ok():
+            out["v"] = names[cb.current()]
+            dlg.destroy()
+        row = ttk.Frame(dlg)
+        row.pack(fill="x", padx=14, pady=12)
+        ttk.Button(row, text="OK", command=ok).pack(side="right")
+        ttk.Button(row, text="Cancel", command=dlg.destroy).pack(side="right", padx=6)
+        dlg.protocol("WM_DELETE_WINDOW", dlg.destroy)
+        dlg.bind("<Return>", lambda e: ok())
+        dlg.bind("<Escape>", lambda e: dlg.destroy())
+        dlg.grab_set()
+        dlg.wait_window()
+        return out["v"]
+
+    def remove_files(self):
+        for iid in self.tree.selection():
+            self.tree.delete(iid)
+        self.save_files()
+
+    def browse_db(self):
+        p = filedialog.asksaveasfilename(defaultextension=".db", confirmoverwrite=False,
+                                         filetypes=[("SQLite", "*.db *.sqlite"), ("All", "*.*")])
+        if p:
+            self.v_db.set(p)
+
+    def browse_tess(self):
+        p = filedialog.askopenfilename(filetypes=[("tesseract", "tesseract.exe tesseract"), ("All", "*.*")])
+        if p:
+            self.v_tpath.set(p)
+
+    def renormalize(self):
+        path = self.v_db.get().strip()
+        if not os.path.isfile(path):
+            messagebox.showerror("Database", "SQLite file not found.")
+            return
+        if self.worker is not None and self.worker.is_alive():
+            messagebox.showerror("Busy", "Stop the running job first.")
+            return
+        if not messagebox.askyesno("Re-normalize", "Recompute the search text from the stored raw OCR for every "
+                                   "page? No API calls are made."):
+            return
+
+        def job():
+            try:
+                n = renormalize_db(path)
+                self.q.put(("log", "INFO", f"Re-normalized {n} pages in {path}"))
+            except Exception as e:
+                self.q.put(("log", "ERROR", f"Re-normalize failed: {e}"))
+        threading.Thread(target=job, daemon=True).start()
+
+    def slim(self):
+        path = self.v_db.get().strip()
+        if not os.path.isfile(path):
+            messagebox.showerror("Database", "SQLite file not found.")
+            return
+        if self.worker is not None and self.worker.is_alive():
+            messagebox.showerror("Busy", "Stop the running job first.")
+            return
+        if not messagebox.askyesno("Slim DB", "One-time shrink: converts the word boxes, removes the duplicate float "
+                                   "copy of the vectors, rebuilds the vector tables with small chunks, clears "
+                                   "raw_response and runs VACUUM. No API calls.\n\nMake a backup copy of the "
+                                   "database first. Continue?"):
+            return
+
+        def job():
+            try:
+                slim_database(path, lambda m: self.q.put(("log", "INFO", m)))
+            except Exception as e:
+                self.q.put(("log", "ERROR", f"Slim failed: {e}"))
+        threading.Thread(target=job, daemon=True).start()
+
+    def relink_pdfs(self):
+        """Re-point books.file_path for PDFs that moved. Only that column changes; a new path is
+        accepted only if the file's SHA-256 equals the stored file_hash."""
+        path = self.v_db.get().strip()
+        if not os.path.isfile(path):
+            messagebox.showerror("Database", "SQLite file not found.")
+            return
+        if self.worker is not None and self.worker.is_alive():
+            messagebox.showerror("Busy", "Stop the running job first.")
+            return
+        db = sqlite3.connect(path)
+        try:
+            rows = db.execute("SELECT id,title,file_name,file_path,file_hash FROM books").fetchall()
+            missing = [r for r in rows if not (r[3] and os.path.isfile(r[3]))]
+            if not missing:
+                messagebox.showinfo("Relink PDFs", f"All {len(rows)} stored PDF paths exist. Nothing to do.")
+                return
+            folder = filedialog.askdirectory(
+                title=f"{len(missing)} PDF(s) not found. Pick the folder that now holds them (subfolders are searched)")
+            if not folder:
+                return
+            wanted = {r[4]: r for r in missing}
+            by_name = {}
+            for root, _dirs, fnames in os.walk(folder):
+                for fn in fnames:
+                    if fn.lower().endswith(".pdf"):
+                        by_name.setdefault(fn.lower(), []).append(os.path.join(root, fn))
+            found = {}                                     # book id -> new path
+            self.root.config(cursor="watch")
+            self.root.update_idletasks()
+            names = {r[0]: (r[2] or "").lower() for r in missing}
+            for bid, nm in names.items():                  # 1st pass: same file name, hash must match
+                for cand in by_name.get(nm, []):
+                    if sha256_file(cand) == next(r[4] for r in missing if r[0] == bid):
+                        found[bid] = cand
+                        break
+            rest = [r for r in missing if r[0] not in found]
+            if rest:                                       # 2nd pass: renamed files, hash every PDF once
+                hashes = {r[4]: r[0] for r in rest}
+                for lst in by_name.values():
+                    for cand in lst:
+                        bid = hashes.get(sha256_file(cand))
+                        if bid and bid not in found:
+                            found[bid] = cand
+            self.root.config(cursor="")
+            if not found:
+                messagebox.showwarning("Relink PDFs", "No PDF in that folder matches a missing book's hash.")
+                return
+            lines = [f"{r[1] or r[2]}\n   -> {found[r[0]]}" for r in missing if r[0] in found]
+            left = len(missing) - len(found)
+            msg = (f"Update the stored path of {len(found)} book(s)?\n\n" + "\n".join(lines[:15])
+                   + (f"\n... and {len(lines) - 15} more" if len(lines) > 15 else "")
+                   + (f"\n\n{left} book(s) still not found." if left else "")
+                   + "\n\nOnly the file path changes; no text or vectors are touched.")
+            if not messagebox.askyesno("Relink PDFs", msg):
+                return
+            for bid, newp in found.items():
+                db.execute("UPDATE books SET file_path=?, file_name=? WHERE id=?",
+                           (newp, os.path.basename(newp), bid))
+            db.commit()
+            self.q.put(("log", "INFO", f"Relinked {len(found)} PDF path(s); {left} still missing."))
+        finally:
+            self.root.config(cursor="")
+            db.close()
+
+    def reset_prompt(self):
+        self.txt_prompt.delete("1.0", "end")
+        self.txt_prompt.insert("1.0", DEFAULT_PROMPT)
+
+    def test_conn(self):
+        key, base = self.v_key.get().strip(), self.v_url.get().strip().rstrip("/")
+        model = self.v_model.get().strip().replace("models/", "")
+        if not (key and base and model):
+            messagebox.showerror("Missing input", "API key, Base URL and Model are required.")
+            return
+
+        def job():
+            try:
+                r = requests.post(f"{base}/models/{model}:generateContent",
+                                  headers={"x-goog-api-key": key, "Content-Type": "application/json"},
+                                  json={"contents": [{"parts": [{"text": "Reply with OK"}]}]}, timeout=30)
+                ok = r.status_code == 200
+                self.q.put(("log", "INFO" if ok else "ERROR",
+                            f"Test: HTTP {r.status_code} " + ("- connection OK" if ok else r.text[:250])))
+            except requests.RequestException as e:
+                self.q.put(("log", "ERROR", f"Test failed: {e}"))
+        threading.Thread(target=job, daemon=True).start()
+
+    def start(self):
+        cfg = self.get_cfg()
+        if not cfg:
+            return
+        files = self.queued_files()
+        if not files:
+            messagebox.showerror("No files", "Add at least one PDF.")
+            return
+        paths = {f_["path"] for f_ in files}
+        for f_ in files:
+            try:
+                parse_range(f_["toc"])
+            except ValueError:
+                messagebox.showerror("TOC pages", f"Invalid TOC page range for {f_['title']}: use e.g. 6-12")
+                return
+            try:
+                parse_volmap(f_["volmap"])
+            except ValueError as e:
+                messagebox.showerror("Vol map", f"{f_['title']}: {e}")
+                return
+            if f_["kind"] != "index" and f_["toc_src"] and f_["toc_src"] not in paths:
+                messagebox.showerror("TOC from", f"{f_['title']}: the index volume '{os.path.basename(f_['toc_src'])}'"
+                                     " is not in the queue. Add it (Kind = Index) or clear 'TOC from'.")
+                return
+        tcfg = None
+        if self.v_tafter.get():
+            tcfg = self.get_tess_cfg()
+            if not tcfg:
+                return
+            cfg.update({k: v for k, v in tcfg.items() if k.startswith("tess_")})
+        ecfg = None
+        if self.v_eafter.get():
+            ecfg = self.get_embed_cfg()
+            if not ecfg:
+                return
+        self.save_cfg(cfg)
+        self.chain_files = (files, tcfg) if tcfg else None
+        self.chain_embed = ecfg
+        self.stop_evt = threading.Event()
+        self.bar["value"] = 0
+        self.set_busy(True)
+        self.worker = Worker(cfg, files, self.q, self.stop_evt)
+        self.worker.start()
+
+    def start_tess(self, files=None, tcfg=None):
+        if self.worker is not None and self.worker.is_alive():
+            messagebox.showerror("Busy", "A job is already running.")
+            return
+        tcfg = tcfg or self.get_tess_cfg()
+        if not tcfg:
+            return
+        files = files or self.queued_files()
+        if not files:
+            messagebox.showerror("No files", "Add at least one PDF.")
+            return
+        self.save_cfg(tcfg)
+        self.stop_evt = threading.Event()
+        self.bar["value"] = 0
+        self.set_busy(True)
+        self.worker = TessWorker(tcfg, files, self.q, self.stop_evt)
+        self.worker.start()
+
+    def start_embed(self, ecfg=None, rebuild=False):
+        if self.worker is not None and self.worker.is_alive():
+            messagebox.showerror("Busy", "A job is already running.")
+            return
+        if rebuild and not messagebox.askyesno("Rebuild all", "Drops every stored vector and embeds every page again "
+                                               "through the API (slow, uses quota). Continue?"):
+            return
+        ecfg = ecfg or self.get_embed_cfg(rebuild)
+        if not ecfg:
+            return
+        self.save_embed_cfg()
+        self.stop_evt = threading.Event()
+        self.bar["value"] = 0
+        self.set_busy(True)
+        self.worker = EmbedWorker(ecfg, self.q, self.stop_evt)
+        self.worker.start()
+
+    def stop(self):
+        self.stop_evt.set()
+        self.chain_files = None
+        self.chain_embed = None
+        self.ui_log("WARN", "Stop requested - finishing the current page(s) ...")
+
+    def poll(self):
+        try:
+            while True:
+                m = self.q.get_nowait()
+                if m[0] == "log":
+                    self.ui_log(m[1], m[2])
+                elif m[0] == "progress":
+                    _, cur, tot, txt = m
+                    self.bar["maximum"], self.bar["value"] = tot, cur
+                    self.lbl.config(text=f"{cur}/{tot}  {txt}"[:60])
+                elif m[0] == "done":
+                    self.set_busy(False)
+                    self.lbl.config(text="Idle")
+                    self.ui_log("INFO", "Run finished.")
+                    if m[1] == "gemini" and self.chain_files and not self.stop_evt.is_set():
+                        files, tcfg = self.chain_files
+                        self.chain_files = None
+                        self.ui_log("INFO", "Starting the Tesseract pass ...")
+                        self.start_tess(files, tcfg)
+                    elif m[1] in ("gemini", "tesseract") and self.chain_embed and not self.stop_evt.is_set():
+                        ecfg, self.chain_embed = self.chain_embed, None
+                        self.ui_log("INFO", "Starting the embeddings run ...")
+                        self.start_embed(ecfg)
+        except queue.Empty:
+            pass
+        self.root.after(150, self.poll)
+
+
+def headless_embed(rebuild):
+    """python gemini_ocr_pipeline.py --embed [--rebuild]  (settings come from ocr_pipeline_config.json)."""
+    try:
+        with open(CFG_PATH, encoding="utf-8") as f:
+            saved = json.load(f)
+    except (OSError, ValueError):
+        saved = {}
+    keys = (split_keys(saved.get("embed_keys")) or split_keys(saved.get("api_key"))
+            or split_keys(os.environ.get("GEMINI_API_KEY", "")))
+    cfg = {"db_path": saved.get("db_path") or os.path.join(APP_DIR, "ocr_library.db"),
+           "base_url": saved.get("base_url") or DEFAULT_URL,
+           "embed_keys": keys, "embed_model": str(saved.get("embed_model") or "gemini-embedding-2"),
+           "embed_batch": min(max(int(saved.get("embed_batch") or 100), 1), 100),
+           "embed_sleep": float(saved.get("embed_sleep") or 60),
+           "embed_max_chars": int(saved.get("embed_max_chars") or 4000),
+           "embed_min_chars": int(saved.get("embed_min_chars") or 40), "embed_rebuild": rebuild}
+    q, stop = queue.Queue(), threading.Event()
+    w = EmbedWorker(cfg, q, stop)
+    w.start()
+    try:
+        while w.is_alive() or not q.empty():
+            try:
+                m = q.get(timeout=1)
+            except queue.Empty:
+                continue
+            if m[0] == "log":
+                print(f"{m[1]:<5} {m[2]}", flush=True)
+            elif m[0] == "progress":
+                print(f"      {m[1]}/{m[2]} {m[3]}", flush=True)
+    except KeyboardInterrupt:
+        stop.set()
+        w.join()
+    return 0
+
+
+if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] == "--renormalize":      # headless: python script.py --renormalize file.db
+        print(f"Re-normalized {renormalize_db(sys.argv[2])} pages")
+    elif "--embed" in sys.argv:                                    # headless embeddings run
+        sys.exit(headless_embed("--rebuild" in sys.argv))
+    elif "--slim" in sys.argv:                                     # headless one-time shrink
+        rest = [a for a in sys.argv[1:] if a != "--slim"]
+        try:
+            _p = rest[0] if rest else json.load(open(CFG_PATH, encoding="utf-8")).get("db_path")
+        except (OSError, ValueError):
+            _p = None
+        sys.exit(0 if slim_database(_p or os.path.join(APP_DIR, "ocr_library.db")) else 1)
+    else:
+        App().root.mainloop()

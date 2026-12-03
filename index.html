@@ -1,0 +1,719 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <script>
+    /* Boot watchdog. Occasionally (e.g. right after a server restart) the page
+       is cut off in transit (net::ERR_CONTENT_LENGTH_MISMATCH) and the scripts
+       never run, leaving only this header. app.js sets window.__appBooted as soon
+       as it has started (it does not wait for the server). If that hasn't
+       happened 5s after load, reload ONCE; a sessionStorage flag stops any loop,
+       and is cleared by the next load that boots normally. If sessionStorage is
+       unavailable, do nothing (can't guard against a loop). */
+    (function () {
+        var KEY = 'boot-watchdog-reloaded';
+        setTimeout(function () {
+            try {
+                if (window.__appBooted) { sessionStorage.removeItem(KEY); return; }
+                if (sessionStorage.getItem(KEY) === '1') return;
+                sessionStorage.setItem(KEY, '1');
+            } catch (e) { return; }
+            location.reload();
+        }, 5000);
+    })();
+    </script>
+    <title>المكتبة الإسلامية</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/fonts.css') }}">
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
+	<link rel="stylesheet" href="{{ url_for('static', filename='css/qp.css') }}">
+	<link rel="stylesheet" href="{{ url_for('static', filename='css/m3ajim.css') }}">
+	<link rel="stylesheet" href="{{ url_for('static', filename='css/mailbox.css') }}">
+	<link rel="stylesheet" href="{{ url_for('static', filename='css/chat.css') }}">
+	<link rel="stylesheet" href="{{ url_for('static', filename='css/side-drawers.css') }}">
+	<link rel="stylesheet" href="{{ url_for('static', filename='css/pdf-reader.css') }}">
+	<link rel="stylesheet" href="{{ url_for('static', filename='css/bookmarks.css') }}">
+	{% if related_pages_enabled %}<link rel="stylesheet" href="{{ url_for('static', filename='css/related-pages.css') }}">{% endif %}
+	<link rel="icon" href="{{ url_for('static', filename='favicon.ico') }}">
+</head>
+<body>
+    <!-- Top Bar -->
+    <header id="top-bar">
+        <div class="logo">المكتبة الإسلامية</div>
+        <div class="controls">
+            <button id="btn-tashkeel" title="إظهار/إخفاء التشكيل">◌ التشكيل</button>
+            <button id="btn-m3ajim-toggle" title="المعاجم العربية">المعاجم</button>
+            <button id="btn-qp-toggle" title="القرآن والتفاسير">القرآن</button>
+            <button id="btn-hk-toggle" title="بحث الحديث">الحديث</button>
+            <button id="btn-dorar-toggle" title="بحث موسوعة الدرر السنية">الدرر</button>
+            <button id="btn-eng-toggle" title="القرآن والحديث بالترجمة الإنجليزية">الترجمات</button>
+            <button id="btn-crosswalk-toggle" title="تفعيل/تعطيل الربط التلقائي بين القرآن والحديث والمكتبة">🔗 الربط</button>
+            <button id="btn-refresh" title="تحديث المكتبة">تحديث المكتبة</button>
+            <button id="btn-embed" title="بناء التمثيلات الدلالية للصفحات الجديدة أو المفقودة">⚡ تمثيلات</button>
+            <span id="grp-import-toc-all" class="btn-group">
+                <button id="btn-import-toc-all" title="يستورد الفهرس المحلي لكل كتاب لم يُستورَد له فهرس بعد">📑 استيراد الفهارس</button>
+                <input type="checkbox" id="chk-import-toc-all-force" title="إعادة استيراد جميع الفهارس">
+            </span>
+            <button id="btn-search-toggle" title="بحث">بحث</button>
+            <button id="btn-ai-toggle" title="الذكاء الاصطناعي">AI</button>
+            <select id="font-selector" title="تغيير الخط">
+                <option value="Amiri">أميري</option>
+                <option value="Amiri Quran">أميري قرآن</option>
+                <option value="El Messiri">المسيري</option>
+                <option value="Lateef">لطيف</option>
+                <option value="Noto Naskh Arabic">نوتو نسخ</option>
+                <option value="Parastoo">پرستو</option>
+                <option value="Qahiri">قاهري</option>
+                <option value="Reem Kufi Fun">ريم كوفي فن</option>
+                <option value="Scheherazade New">شهرزاد</option>
+            </select>
+            <button id="btn-logs-toggle" title="سجل الخادم">📋 السجل</button>
+            <button id="btn-pdf-toggle" title="غير متاح: لا توجد نسخة PDF مرتبطة بهذا الكتاب" disabled>مطبوع</button>
+            <button id="btn-shutdown" title="إيقاف الخادم">إغلاق</button>
+        </div>
+    </header>
+
+    <!-- Shutdown confirm overlay -->
+    <div id="shutdown-confirm-overlay">
+        <div id="shutdown-confirm-box">
+            <p>هل تريد فعلاً إيقاف الخادم؟<br>لن تتمكن من استخدام المكتبة حتى تُعيد تشغيله يدوياً.</p>
+            <div class="row">
+                <button id="shutdown-confirm-yes">نعم، أوقفه</button>
+                <button id="shutdown-confirm-no">إلغاء</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Post-shutdown message -->
+    <div id="shutdown-dead-msg">تم إيقاف الخادم. يمكنك إغلاق هذه النافذة.</div>
+
+    <!-- Quran Pedia overlay (القرآن) — mirrors #hk-overlay's structure
+         exactly: #qp-results-pane (reader + search results) never destroyed
+         by drilling into an ayah's tafsir/qiraat/asbab/e3rab/nasekh; that
+         detail view lives in an unlimited-depth stack in #qp-detail-pane. -->
+    <div id="qp-overlay" class="ai-block-modal-overlay hk-overlay">
+        <div class="ai-block-modal hk-modal qp-modal">
+            <div class="panel-header hk-modal-header">
+                <h3 id="qp-modal-title">القرآن الكريم</h3>
+                <button id="qp-btn-tashkeel" title="إظهار/إخفاء التشكيل (لا يشمل قارئ المصحف)">◌ التشكيل</button>
+                <button id="qp-btn-divergence" title="إظهار/إخفاء تمييز كلمات اختلاف القراءات">تمييز القراءات</button>
+                <button id="qp-close" class="ai-block-modal-close">&times;</button>
+            </div>
+
+            <div id="qp-results-pane">
+                <div class="hk-mode-tabs">
+                    <button type="button" class="hk-mode-tab active" data-qp-mode="reader">القراءة</button>
+                    <button type="button" class="hk-mode-tab" data-qp-mode="ayahs">بحث في القرآن</button>
+                    <button type="button" class="hk-mode-tab" data-qp-mode="books">بحث في التفاسير</button>
+                    <button type="button" class="hk-mode-tab" data-qp-mode="root">بحث بجذر الكلمة</button>
+                    <button type="button" class="hk-mode-tab" data-qp-mode="listen">الاستماع</button>
+                </div>
+
+                <div id="qp-reader-controls" class="qp-reader-controls">
+                    <select id="qp-surah-select"></select>
+                    <select id="qp-mushaf-select"></select>
+                </div>
+
+                <div id="qp-recitation-bar" class="qp-recitation-bar hidden">
+                    <select id="qp-reciter-select"></select>
+                    <button id="qp-recitation-playpause" type="button" class="qp-recitation-playpause" aria-label="تشغيل/إيقاف">
+                        <svg viewBox="0 0 18 18" fill="currentColor"><path d="M13 3.5v13l-9-6.5z"/></svg>
+                    </button>
+                    <input id="qp-recitation-seek" type="range" min="0" max="1000" value="0" class="qp-recitation-seek">
+                    <input id="qp-recitation-volume" type="range" min="0" max="100" value="100" class="qp-recitation-volume" title="مستوى الصوت">
+                </div>
+
+                <!-- الاستماع: recitations from the Quranpedia index (see the "الاستماع" section in qp.js) -->
+                <div id="qp-listen-pane" class="ql-pane hidden">
+                    <div class="ql-filters">
+                        <div class="ql-dd" id="ql-dd-rawi"></div>
+                        <div class="ql-dd" id="ql-dd-surah"></div>
+                        <div class="ql-dd" id="ql-dd-rec"></div>
+                    </div>
+                    <div class="ql-legend-row">
+                        <span class="ql-legend"><span class="ql-timed-mark">●</span> تسجيل يتتبّع الآية الجارية أثناء التلاوة</span>
+                        <button id="ql-reset" type="button" class="ql-reset hidden">إعادة ضبط</button>
+                    </div>
+                    <div class="ql-player">
+                        <button id="ql-playpause" type="button" class="qp-recitation-playpause" aria-label="تشغيل/إيقاف" disabled>
+                            <svg viewBox="0 0 18 18" fill="currentColor"><path d="M13 3.5v13l-9-6.5z"/></svg>
+                        </button>
+                        <input id="ql-seek" type="range" min="0" max="1000" value="0" class="qp-recitation-seek" disabled>
+                        <input id="ql-volume" type="range" min="0" max="100" value="100" class="qp-recitation-volume" title="مستوى الصوت">
+                    </div>
+                    <div id="ql-status" class="ql-status hidden"></div>
+                    <div class="qp-reader-scroll ql-text-scroll">
+                        <div id="ql-surah-header"></div>
+                        <div id="ql-text"></div>
+                    </div>
+                </div>
+                <div class="toc-search-box hk-search-box qp-search-box-wrap hidden" id="qp-search-box-wrap">
+                    <div class="qp-search-input-inner">
+                        <input type="text" id="qp-search-input" dir="rtl" placeholder="ابحث...">
+                        <button type="button" id="qp-search-clear" class="hk-search-box-clear hidden" title="مسح">&times;</button>
+                    </div>
+                </div>
+
+                <div id="qp-results-summary" class="search-results-summary hidden"></div>
+                <div id="qp-reader-scroll" class="qp-reader-scroll">
+                    <div id="qp-surah-header"></div>
+                    <div id="qp-surah-about" class="hidden"></div>
+                    <div id="qp-ayah-list"></div>
+                    <div id="qp-pager"></div>
+                </div>
+                <div id="qp-results-list" class="hk-results-list hidden"></div>
+            </div>
+
+            <div id="qp-detail-pane" class="hidden">
+                <div class="hk-detail-nav">
+                    <button id="qp-detail-back" class="search-back-btn">&rarr; رجوع</button>
+                    <button id="qp-detail-results" class="hk-results-btn">⌂ العودة إلى القائمة</button>
+                </div>
+                <div id="qp-detail-body"></div>
+            </div>
+        </div>
+    </div>
+
+    <!-- Quran Pedia word / root popover (unchanged — lightweight, not part of the pane stack) -->
+    <div id="qp-word-popover" class="qp-popover"></div>
+
+    <!-- Arabic-Arabic dictionaries overlay (المعاجم) — markup as documented
+         in m3ajim_overlay.html; wired up entirely by m3ajim.js's own
+         DOMContentLoaded init (button/element lookups, open/close, search,
+         detail pane). See that file for the ".hk-overlay/.hk-modal" shell
+         convention shared with #qp-overlay/#hk-overlay above. -->
+    <div id="m3ajim-overlay" class="ai-block-modal-overlay hk-overlay">
+        <div class="ai-block-modal hk-modal m3ajim-modal">
+            <div class="panel-header hk-modal-header">
+                <h3>المعاجم العربية</h3>
+                <button id="m3ajim-btn-tashkeel" type="button" title="إظهار/إخفاء التشكيل">◌ التشكيل</button>
+                <button class="ai-block-modal-close" id="m3ajim-close" type="button">×</button>
+            </div>
+
+            <div class="toc-search-box hk-search-box">
+                <div class="m3ajim-search-input-wrap">
+                    <input type="text" id="m3ajim-search-input" placeholder="ابحث عن كلمة..." autocomplete="off">
+                    <button class="m3ajim-search-clear hidden" id="m3ajim-search-clear" type="button" aria-label="مسح البحث">×</button>
+                </div>
+            </div>
+
+            <div class="m3ajim-filter-row">
+                <label for="m3ajim-dictionary-select">المعجم:</label>
+                <select id="m3ajim-dictionary-select">
+                    <option value="">كل المعاجم</option>
+                </select>
+                <button id="m3ajim-browse-btn" type="button" disabled>تصفح</button>
+            </div>
+
+            <div id="m3ajim-results-summary" class="search-results-summary">اكتب للبحث</div>
+
+            <!-- Results layer -->
+            <div id="m3ajim-results-pane">
+                <div class="hk-results-list" id="m3ajim-results-list"></div>
+            </div>
+
+            <!-- Detail layer (full definition), hidden until a result is opened -->
+            <div id="m3ajim-detail-pane" class="hidden">
+                <button class="search-back-btn" id="m3ajim-detail-back" type="button">← عودة للنتائج</button>
+                <div class="m3ajim-detail-body" id="m3ajim-detail-body"></div>
+            </div>
+        </div>
+    </div>
+
+    <!-- Categories curtain (التصنيفات) — NOT a modal like #hk-overlay/#qp-*.
+         A drawer anchored to the sidebar's position, fixed-position,
+         overlaying part of #reader when open. Slides in/out via
+         translateX, toggled by #btn-cat-toggle in .sidebar-header (see
+         above). #hk-overlay/#qp-* modals sit above this (z-index) and
+         their own backdrops visually cover the curtain if it's open when
+         one of them is triggered — the curtain itself does nothing
+         special for that, it's just z-index ordering. -->
+    <div id="cat-curtain">
+        <div id="cat-curtain-inner">
+            <div class="panel-header cat-curtain-header">
+                <h3>التصنيفات</h3>
+                <button id="close-cat" class="ai-block-modal-close" title="إغلاق">&times;</button>
+            </div>
+
+            <div id="cat-list-pane">
+                <div class="toc-search-box cat-search-box">
+                    <input type="text" id="cat-search-input" dir="rtl" placeholder="تصفية التصنيفات والكتب..." autocomplete="off">
+                    <button id="cat-search-clear" class="toc-search-clear hidden" title="مسح">&times;</button>
+                </div>
+                <div id="cat-focus-breadcrumb" class="hidden">
+                    <span id="cat-focus-breadcrumb-back">الكتب</span>
+                    <span class="focus-breadcrumb-sep">←</span>
+                    <span id="cat-focus-breadcrumb-title"></span>
+                </div>
+                <div id="cat-tree"></div>
+            </div>
+        </div>
+        <div id="cat-resize-handle" title="اسحب لتغيير العرض"></div>
+    </div>
+
+    <!-- OCR curtain (المقالات والكتب الممسوحة) — same kind of drawer as #cat-curtain (right-docked, own width,
+         own remembered open state), but it lists the scanned documents of the OCR library, which are kept in a
+         separate front-end list (ocrDocs in app.js) and are never part of #book-tree / #cat-tree.
+         Opening one of the two curtains closes the other (see setCatCurtainOpen / setOcrCurtainOpen).
+         Two stacked sections — المقالات (flat list) above الكتب (grouped by author, each expands to its TOC) —
+         with a separator and ONE filter box shared by both. As in #cat-curtain, the resize handle must come
+         AFTER the inner wrapper in source order (the document is RTL). -->
+    <div id="ocr-curtain">
+        <div id="ocr-curtain-inner">
+            <div class="panel-header cat-curtain-header ocr-curtain-header">
+                <h3>المقالات والكتب الممسوحة</h3>
+                <button id="close-ocr" class="ai-block-modal-close" type="button" title="إغلاق">&times;</button>
+            </div>
+
+            <div class="toc-search-box cat-search-box ocr-search-box">
+                <input type="text" id="ocr-search-input" dir="rtl" placeholder="تصفية المقالات والكتب..." autocomplete="off">
+                <button id="ocr-search-clear" class="toc-search-clear hidden" type="button" title="مسح">&times;</button>
+            </div>
+
+            <div id="ocr-scroll">
+                <section class="ocr-section" id="ocr-articles-section">
+                    <h4 class="ocr-section-title"><span>المقالات</span><span class="ocr-count" id="ocr-articles-count"></span></h4>
+                    <div id="ocr-articles-list"></div>
+                </section>
+                <div class="ocr-separator"></div>
+                <section class="ocr-section" id="ocr-books-section">
+                    <h4 class="ocr-section-title"><span>الكتب</span><span class="ocr-count" id="ocr-books-count"></span></h4>
+                    <div id="ocr-books-tree"></div>
+                </section>
+            </div>
+            <div id="ocr-status" class="ocr-status hidden" role="status"></div>
+        </div>
+        <div id="ocr-resize-handle" title="اسحب لتغيير العرض"></div>
+    </div>
+
+    <!-- Hadith knowledge graph overlay (بحث الحديث) — replaces the old
+         narrators-only overlay entirely. Two layers, not two panes:
+           - #hk-results-pane: the live search (mode tabs + box + results),
+             NEVER destroyed by drilling into detail views — it's exactly
+             how you left it whenever you return to it.
+           - #hk-detail-pane: an unlimited-depth stack of detail views
+             (hadith / meaning-group / narrator / critic / book / topic),
+             pushed to as you click through internal links. A back button
+             pops one level; the "نتائج البحث" button (always visible,
+             present in BOTH layers) jumps straight back to the results
+             layer in one click regardless of how deep the stack is. -->
+    <div id="hk-overlay" class="ai-block-modal-overlay hk-overlay">
+        <div class="ai-block-modal hk-modal">
+            <div class="panel-header hk-modal-header">
+                <h3 id="hk-modal-title">بحث الحديث</h3>
+                <button id="hk-btn-tashkeel" title="إظهار/إخفاء التشكيل">◌ التشكيل</button>
+                <button id="close-hk" class="ai-block-modal-close">&times;</button>
+            </div>
+
+            <div id="hk-results-pane">
+                <div class="hk-mode-tabs">
+                    <button type="button" class="hk-mode-tab active" data-mode="hadith">نص الحديث</button>
+                    <button type="button" class="hk-mode-tab" data-mode="group">المتون المجمعة</button>
+                    <button type="button" class="hk-mode-tab" data-mode="rawi">الرواة</button>
+                    <button type="button" class="hk-mode-tab" data-mode="topic">الموضوعات</button>
+                    <button type="button" class="hk-mode-tab" data-mode="aqwal">أقوال النقّاد</button>
+                    <button type="button" class="hk-mode-tab" data-mode="alem">الأئمة والنقّاد</button>
+                    <button type="button" class="hk-mode-tab" data-mode="book">الكتب</button>
+                </div>
+
+                <div class="toc-search-box hk-search-box">
+                    <input type="text" id="hk-search-input" dir="rtl" placeholder="ابحث..." autocomplete="off">
+                    <button id="hk-search-clear" class="toc-search-clear hidden" title="مسح البحث">&times;</button>
+                </div>
+
+                <div id="hk-rawi-filters" class="hk-filters hidden">
+                    <label>الرتبة:
+                        <select id="hk-filter-rank">
+                            <option value="">الكل</option>
+                        </select>
+                    </label>
+                    <label><input type="checkbox" id="hk-filter-bukhari"> روى له البخاري</label>
+                    <label><input type="checkbox" id="hk-filter-muslim"> روى له مسلم</label>
+                </div>
+
+                <div id="hk-results-summary" class="search-results-summary">اكتب للبحث</div>
+                <div id="hk-results-list" class="hk-results-list"></div>
+            </div>
+
+            <div id="hk-detail-pane" class="hidden">
+                <div class="hk-detail-nav">
+                    <button id="hk-detail-back" class="search-back-btn">&rarr; السابق</button>
+                    <button id="hk-detail-results" class="hk-results-btn">🔍 نتائج البحث</button>
+                </div>
+                <div id="hk-detail-body"></div>
+            </div>
+        </div>
+    </div>
+
+    <!-- Dorar overlay (الدرر) — same external shell as #hk-overlay/#qp-overlay
+         (centered modal, × close button, header bar); content is the
+         standalone dorar.html loaded as-is via iframe, so none of its own
+         markup/JS/fonts are touched. Only an App-palette CSS override
+         (see dorar.html's own added <style> block) reaches in — its data-
+         driven grade colors (سنن/حسن/ضعيف) are deliberately left alone. -->
+    <div id="dorar-overlay" class="ai-block-modal-overlay hk-overlay">
+        <div class="ai-block-modal hk-modal dorar-modal">
+            <div class="panel-header hk-modal-header">
+                <h3 id="dorar-modal-title">الدرر</h3>
+                <button id="close-dorar" class="ai-block-modal-close">&times;</button>
+            </div>
+            <iframe id="dorar-frame" src="/dorar.html" title="الدرر"></iframe>
+        </div>
+    </div>
+
+    <!-- Quran & Hadith Translations overlay (الترجمات) — same external
+         shell convention as the other three modals, but sized larger (see
+         .eng-modal in style.css) since eng.html's own layout is a
+         sidebar + reading pane meant for sustained reading, not a quick
+         search result. Content is the standalone eng.html loaded as-is
+         via iframe; only an App-palette CSS override reaches in, its own
+         fonts and the h-grade authenticity color are left alone. -->
+    <div id="eng-overlay" class="ai-block-modal-overlay hk-overlay">
+        <div class="ai-block-modal hk-modal eng-modal">
+            <div class="panel-header hk-modal-header">
+                <h3 id="eng-modal-title">الترجمات</h3>
+                <button id="close-eng" class="ai-block-modal-close">&times;</button>
+            </div>
+            <iframe id="eng-frame" src="/eng.html" title="الترجمات"></iframe>
+        </div>
+    </div>
+
+    <!-- Generic app-styled alert modal. Replaces every plain alert() call
+         across app.js (connection errors, import/refresh/embed results,
+         etc.) so messages match the app's palette and fonts instead of the
+         browser's native system alert box. Reuses the same
+         .ai-block-modal-overlay/.ai-block-modal base as #toc-report-overlay
+         below. Content filled in by showAppAlert() in app.js; a single
+         shared instance is reused for every call site, one at a time. -->
+    <div id="app-alert-overlay" class="ai-block-modal-overlay hidden">
+        <div class="ai-block-modal app-alert-modal">
+            <button id="app-alert-close" class="ai-block-modal-close">&times;</button>
+            <div id="app-alert-message"></div>
+            <div class="app-alert-actions">
+                <button id="app-alert-ok" type="button">حسناً</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Generic app-styled confirm modal (Yes/No). Replaces native
+         confirm() calls (bulk-delete prompts in the Ask history panel,
+         etc.) — same rationale as #app-alert-overlay above, but confirm()
+         needs two buttons and a callback instead of one OK. Content/handler
+         wired by showAppConfirm() in app.js; one shared instance. -->
+    <div id="app-confirm-overlay" class="ai-block-modal-overlay hidden">
+        <div class="ai-block-modal app-confirm-modal">
+            <button id="app-confirm-close" class="ai-block-modal-close">&times;</button>
+            <div id="app-confirm-message"></div>
+            <div class="app-confirm-actions">
+                <button id="app-confirm-cancel" type="button">إلغاء</button>
+                <button id="app-confirm-ok" type="button">تأكيد</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Job-progress toast: one shared, non-blocking message for the long
+         library jobs (⚡ تمثيلات, 📑 استيراد الفهارس). Text is set by
+         showJobToast()/hideJobToast() in app.js. Hosts the إيقاف button (bulk
+         TOC import) and the إيقاف button (⚡ تمثيلات cancel); one is shown at
+         a time. Positioned over #reader by positionJobToast(). -->
+    <div id="job-toast" class="hidden" role="status" aria-live="polite">
+        <span class="spinner"></span>
+        <span id="job-toast-text"></span>
+        <button id="btn-embed-cancel" class="hidden" title="إلغاء بناء التمثيلات الجاري (ما بُني منها يبقى محفوظاً)">إيقاف</button>
+        <button id="btn-import-toc-all-stop" class="hidden" title="إيقاف عملية استيراد الفهارس الجارية">إيقاف</button>
+    </div>
+
+    <!-- Bulk TOC import (📑 استيراد الفهارس) completion report. Replaces a
+         plain alert() so failed books can carry a per-book "لا تُظهر مجددًا"
+         dismiss action — a native alert has no room for buttons. Content is
+         filled in by showTocImportReport() in app.js. -->
+    <div id="toc-report-overlay" class="ai-block-modal-overlay hidden">
+        <div class="ai-block-modal toc-report-modal">
+            <button id="toc-report-close" class="ai-block-modal-close">&times;</button>
+            <h3>نتيجة استيراد الفهارس</h3>
+            <div id="toc-report-summary"></div>
+            <div id="toc-report-failed-section">
+                <div class="toc-report-failed-header">
+                    <span id="toc-report-failed-title">الكتب التي فشلت</span>
+                    <button id="toc-report-dismiss-all" type="button">تجاهل الكل (لا تُظهر مجددًا)</button>
+                </div>
+                <ul id="toc-report-failed-list"></ul>
+                <div id="toc-report-hidden-note"></div>
+            </div>
+        </div>
+    </div>
+
+    <!-- Server console log panel (streams app.py's stdout/stderr, polled
+         from /api/logs — see setupLogPanel() in app.js) -->
+    <div id="log-panel">
+        <div class="log-panel-header">
+            <span>سجل الخادم (Server Log)</span>
+            <button id="close-logs" title="إغلاق">&times;</button>
+        </div>
+        <div id="log-content"></div>
+    </div>
+
+    <!-- AI Panel (Left Side) -->
+    <aside id="ai-panel" class="hidden">
+        <div class="panel-header">
+            <h3>AI</h3>
+            <div class="panel-header-actions">
+                <button id="btn-ai-delete-selected" class="ai-copy-btn ai-clear-all-btn hidden" type="button" title="حذف الأسئلة والأجوبة المحددة">حذف المحدد (0)</button>
+                <button id="btn-ai-clear-all" class="ai-copy-btn ai-clear-all-btn" title="مسح كل الأسئلة والأجوبة المحفوظة">❌ مسح الكل</button>
+                <button id="btn-ai-settings-collapse" class="ai-icon-btn" type="button" title="طي/عرض الإعدادات" aria-expanded="true">▾</button>
+                <button id="close-ai">&times;</button>
+            </div>
+        </div>
+        <div id="ai-settings-pane">
+            <div class="ai-agent-selector">
+                <label for="ai-agent">اختر نموذج الذكاء الاصطناعي:</label>
+                <select id="ai-agent">
+                    <option value="gemini">Google Gemini</option>
+                </select>
+            </div>
+            <div class="ai-mode-selector">
+                <label for="ai-answer-mode">نمط الإجابة:</label>
+                <select id="ai-answer-mode">
+                    <option value="strict">الاعتماد على المقتطفات فقط</option>
+                    <option value="extended">البناء على المقتطفات وتوسيعها</option>
+                </select>
+            </div>
+            <div class="ai-topk-selector">
+                <label for="ai-top-k" title="عدد المقتطفات المستخدمة في الإجابة. اتركه فارغاً لاستخدام القيمة الافتراضية من config.ini">top_k (اتركه فارغاً للقيمة الافتراضية):</label>
+                <input type="text" inputmode="numeric" id="ai-top-k" placeholder="افتراضي config.ini">
+            </div>
+            <div class="ai-scope-selector">
+                <button id="btn-ai-scope" type="button">
+                    <span id="ai-scope-label">📚 نطاق البحث: كل المكتبة</span>
+                    <span class="ai-scope-arrow">▾</span>
+                </button>
+                <div id="ai-scope-panel" class="hidden">
+                    <div class="ai-scope-panel-header">
+                        <input type="text" id="ai-scope-filter" dir="rtl" placeholder="تصفية الكتب..." autocomplete="off">
+                        <button id="ai-scope-select-all" type="button">تحديد الكل</button>
+                        <button id="ai-scope-clear" type="button">إلغاء التحديد</button>
+                    </div>
+                    <div id="ai-scope-book-list"></div>
+                </div>
+            </div>
+        </div>
+        <div id="ai-messages"></div>
+        <div class="ai-input-area">
+            <textarea id="ai-input" dir="rtl" placeholder="اطرح سؤالك..."></textarea>
+            <button id="btn-send-ai">إرسال</button>
+        </div>
+    </aside>
+
+    <!-- Main Layout: PDF pane (hidden by default) | Reader | Sidebar, left to right on screen -->
+    <div id="main-layout">
+        <!-- #content-area wraps #pdf-pane + #pdf-layout-splitter + #reader
+             as a column: #tab-strip sits above both (it represents reader
+             content -- switching tabs swaps the whole pdf+text area
+             beneath it -- not sidebar/browse state, so it's scoped here
+             rather than spanning the full #main-layout width). Hidden
+             entirely while only one tab is open (see tabs.js
+             renderTabStrip) -- team decision: no tabs UI at all until a
+             2nd tab is intentionally opened. Stays visible while
+             #book-content scrolls underneath it because #reader (not
+             #content-area) is the actual scrolling element, so #tab-strip
+             -- outside #reader's own scroll box -- is never carried away
+             by that scroll in the first place; see style.css's own
+             comment on #content-area for why position: sticky is set
+             here too, defensively, without the current behavior actually
+             depending on it. -->
+        <div id="content-area">
+            <div id="tab-strip" class="hidden"></div>
+
+            <div id="content-row">
+                <!-- Linked-PDF viewer pane (leftmost when split view is active).
+                     Hidden by default; shown only while #btn-pdf-toggle is active
+                     AND the current book has a linked PDF for its part. Built on
+                     PDF.js (vendored under static/vendor/pdfjs/ -- see
+                     static/js/pdf-viewer.js) rather than a plain <iframe> because
+                     the scroll-sync requirement (jumping to a new page as the
+                     text pane scrolls) needs a controllable "go to page N" API,
+                     which an iframed native PDF viewer does not expose. -->
+                <div id="pdf-pane" class="hidden">
+                    <div id="pdf-pane-toolbar">
+                        <span id="pdf-pane-page-label"></span>
+                    </div>
+                    <div id="pdf-pane-viewer" tabindex="0"></div>
+                    <!-- Jump-to-page box: independent of the text pane entirely --
+                         lets you leap straight to any printed page within the PDF
+                         itself, e.g. from page 5 to page 350. -->
+                    <div id="pdf-pane-jumpbox">
+                        <input type="text" inputmode="numeric" id="pdf-pane-jump-input" placeholder="رقم الصفحة" autocomplete="off">
+                        <button id="pdf-pane-jump-btn" type="button">اذهب</button>
+                    </div>
+                </div>
+
+                <!-- Draggable divider: drag to resize the PDF pane vs the reader.
+                     Hidden together with #pdf-pane (see app.js setupPdfToggle),
+                     since there's nothing to resize while the PDF pane is off. -->
+                <div id="pdf-layout-splitter" class="hidden" title="اسحب لتغيير عرض لوحة الملف المصور"></div>
+
+                <!-- Reader (Left side) -->
+                <main id="reader">
+                    <div id="welcome">
+                        <h1>مرحباً بك في المكتبة الإسلامية</h1>
+                        <p>اختر كتاباً من القائمة على اليمين للبدء بالقراءة.</p>
+                        <p>يمكنك البحث في المكتبة أو طرح الأسئلة على المساعد الذكي.</p>
+                    </div>
+                    <div id="book-content" class="hidden"></div>
+
+                    <!-- Scanned-document reader (Step 4): shown instead of #welcome/#book-content while the
+                         active tab is a scanned PDF (tab.type === 'scanned'). The PDF takes the full reader
+                         width; the machine-extracted text panel is optional and off by default. Driven by
+                         setupScannedReader() in app.js, on top of PdfPane.create() (pdf-viewer.js). -->
+                    <div id="scanned-view" class="hidden">
+                        <div id="scanned-toolbar">
+                            <span id="scanned-page-label" class="scanned-page-label" title="رقم الصفحة المطبوعة أولاً، ثم رقم صفحة ملف PDF"></span>
+                            <span class="scanned-tool-group scanned-jump">
+                                <select id="scanned-jump-mode" title="نوع رقم الصفحة المراد الانتقال إليه">
+                                    <option value="printed">مطبوعة</option>
+                                    <option value="pdf">PDF</option>
+                                </select>
+                                <input type="text" inputmode="numeric" id="scanned-jump-input" placeholder="رقم الصفحة" autocomplete="off">
+                                <button id="scanned-jump-btn" type="button">اذهب</button>
+                            </span>
+                            <span id="scanned-flash" class="scanned-flash hidden" role="status"></span>
+                            <span class="scanned-tool-group scanned-zoom">
+                                <button id="scanned-zoom-out" type="button" title="تصغير">&minus;</button>
+                                <span id="scanned-zoom-label" class="scanned-zoom-label">100%</span>
+                                <button id="scanned-zoom-in" type="button" title="تكبير">+</button>
+                                <button id="scanned-fit-btn" type="button" class="active-toggle" title="ملاءمة العرض">ملاءمة العرض</button>
+                            </span>
+                            <span class="scanned-tool-group scanned-toggles">
+                                <button id="scanned-text-toggle" type="button" title="عرض النص المستخرج آلياً من الصفحة (OCR)">النص المستخرج</button>
+                                <button id="scanned-hl-toggle" type="button" class="active-toggle" title="تمييز كلمات البحث على الصفحة المصورة">تمييز</button>
+                            </span>
+                        </div>
+                        <div id="scanned-body">
+                            <div id="scanned-viewer" tabindex="0"></div>
+                            <aside id="scanned-text-panel" class="hidden">
+                                <div id="scanned-text-notice" class="scanned-text-notice">نص مستخرج آلياً من الصورة (OCR) وقد يحتوي على أخطاء؛ المرجع هو الصفحة المصورة.</div>
+                                <div id="scanned-text-head" class="scanned-text-head"></div>
+                                <div id="scanned-text-body" class="scanned-text-body" dir="rtl"></div>
+                            </aside>
+                            <div id="scanned-message" class="hidden" role="status">
+                                <div id="scanned-message-text"></div>
+                                <div id="scanned-message-actions">
+                                    <button id="scanned-relink-btn" type="button" class="hidden">ربط ملف PDF</button>
+                                    <button id="scanned-retry-btn" type="button" class="hidden">إعادة المحاولة</button>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                </main>
+            </div>
+        </div>
+
+        <!-- Draggable divider: drag to resize the sidebar -->
+        <div id="layout-splitter" title="اسحب لتغيير عرض اللوحة الجانبية"></div>
+
+        <!-- Collapses #sidebar to a slim rail (see toggleSidebarCollapse()
+             in app.js) so text+PDF split view has more width to work
+             with, without permanently losing the TOC (per the earlier
+             design decision to keep it, not hide it, during split view).
+             Lives OUTSIDE #sidebar (unlike #btn-cat-toggle, which lives
+             INSIDE #cat-curtain and therefore hides along with it) so
+             it stays reachable and can restore the sidebar even while
+             collapsed. Same icon/rotation idiom as .cat-toggle-icon. -->
+        <button id="btn-sidebar-collapse" class="cat-toggle-icon" title="طي/إظهار اللوحة الجانبية">‹</button>
+
+        <!-- OCR curtain trigger (المقالات والكتب الممسوحة). Sits in the same header row as
+             #btn-sidebar-collapse / #btn-cat-toggle; like #btn-sidebar-collapse it lives OUTSIDE #sidebar so it
+             stays reachable while the sidebar is collapsed. top/right are set by alignWithCatToggle() in app.js. -->
+        <button id="btn-ocr-toggle" class="cat-toggle-icon ocr-toggle-icon" type="button" title="المقالات والكتب الممسوحة" aria-pressed="false"><svg class="cat-toggle-svg" viewBox="0 0 24 24" width="15" height="15" aria-hidden="true"><path d="M4 8V5a1 1 0 0 1 1-1h3M16 4h3a1 1 0 0 1 1 1v3M20 16v3a1 1 0 0 1-1 1h-3M8 20H5a1 1 0 0 1-1-1v-3"/><line x1="4" y1="12" x2="20" y2="12"/></svg></button>
+
+        <!-- Sidebar / TOC (Right side) -->
+        <aside id="sidebar">
+            <div class="sidebar-header">
+                <button id="btn-cat-toggle" class="cat-toggle-icon" title="التصنيفات"><svg class="cat-toggle-svg" viewBox="0 0 24 24" width="15" height="15"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="15" y1="4" x2="15" y2="20"/></svg></button>
+            </div>
+            <div id="sidebar-search">
+                <div class="sidebar-search-row">
+                    <input type="text" id="sidebar-search-input" dir="rtl" placeholder="بحث في عناوين الكتب والفهارس..." autocomplete="off">
+                    <button id="sidebar-search-clear" class="hidden" title="مسح البحث">&times;</button>
+                    <button id="sidebar-search-go" class="hidden" type="button" title="بحث دلالي (Enter)"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><line x1="15.5" y1="15.5" x2="21" y2="21"/></svg></button>
+                </div>
+                <div class="sidebar-search-scope hidden">
+                    <button type="button" class="scope-btn active" data-scope="all">كل المكتبة</button>
+                    <button type="button" class="scope-btn" data-scope="current">هذا الكتاب</button>
+                    <label id="lbl-search-all-volumes" class="hidden" title="توسيع البحث لكل أجزاء هذا الكتاب">
+                        <input type="checkbox" id="chk-search-all-volumes"> كل الأجزاء
+                    </label>
+                    <label id="lbl-search-semantic" title="بحث دلالي: يبحث بالمعنى لا باللفظ في نصوص الصفحات — اكتب ثم اضغط Enter أو أيقونة البحث">
+                        <input type="checkbox" id="chk-search-semantic"> دلالي
+                    </label>
+                </div>
+            </div>
+            <div id="sidebar-search-results" class="hidden"></div>
+            <div class="toc-search-box">
+                <input type="text" id="toc-search-input" dir="rtl" placeholder="تصفية الفهرس المعروض (كتاب، عنوان، مؤلف)..." autocomplete="off">
+                <button id="toc-search-clear" class="toc-search-clear hidden" title="مسح">×</button>
+            </div>
+            <div id="focus-breadcrumb" class="hidden">
+                <span id="focus-breadcrumb-back">الكتب</span>
+                <span class="focus-breadcrumb-sep">←</span>
+                <span id="focus-breadcrumb-title"></span>
+            </div>
+            <!-- Sort controls for #book-tree. The toggle row is always
+                 visible (outside focus mode); the letter jump bar below it
+                 only appears in أبجدي mode, since jumping by initial is
+                 meaningless in folder or last-read order. Both are hidden
+                 wholesale in focus mode, where the tree holds one book. -->
+            <div id="book-sort-bar">
+                <div id="book-sort-toggles">
+                    <button type="button" class="book-sort-btn active" data-sort="default" title="ترتيب المجلدات كما يرده الخادم">افتراضي</button>
+                    <button type="button" class="book-sort-btn" data-sort="abjadi" title="ترتيب أبجدي مع تجاهل أل التعريف والتشكيل">أبجدي</button>
+                    <button type="button" class="book-sort-btn" data-sort="recent" title="الكتب التي قُرئت حديثًا أولًا">الأحدث قراءة</button>
+                </div>
+                <div id="book-letter-bar" class="hidden"></div>
+            </div>
+            <div id="book-tree"></div>
+        </aside>
+    </div>
+
+    <script src="{{ url_for('static', filename='js/digits.js') }}"></script>
+    <script src="{{ url_for('static', filename='js/hk-tree.js') }}"></script>
+    <!-- Load order: hk-tree.js, then pdfjs + pdf-viewer.js, then app.js,
+         then qp.js -- each file only calls into an earlier one from
+         inside a later user-interaction handler (click, change,
+         DOMContentLoaded-deferred work), never at parse time, so this
+         isn't strictly required for anything working today. It's kept
+         dependency-first anyway (the file providing shared globals loads
+         before the file consuming them) so that doesn't remain true only
+         by luck as the app grows: app.js calls renderHkTree() (hk-tree.js)
+         from a click handler, calls into pdf-viewer.js's PdfPane API from
+         the pdf-toggle/scroll-sync handlers, and qp.js reads app.js's
+         crosswalkEnabled/uiStateGet/uiStateSet from its own render
+         functions (also only interaction-triggered). -->
+    <script src="{{ url_for('static', filename='vendor/pdfjs/pdf.min.js') }}"></script>
+    <script src="{{ url_for('static', filename='js/pdf-viewer.js') }}"></script>
+    <!-- tabs.js MUST load before app.js (unlike the other files above,
+         this is a real dependency, not just a convention): it defines
+         currentBookId/currentSlidesData/currentBookStructure/
+         pdfPaneActive/pdfLinked/pdfLastKnownPage/renderToken as
+         window-level accessors, and app.js reads/writes them starting at
+         parse time (top-level `var books = [];` block) as well as from
+         handlers. -->
+    <script src="{{ url_for('static', filename='js/tabs.js') }}"></script>
+    <script src="{{ url_for('static', filename='js/app.js') }}"></script>
+    <script src="{{ url_for('static', filename='js/qp.js') }}"></script>
+    <!-- m3ajim.js loads last: it depends on app.js's debounce() and (best-
+         effort, with a fallback if absent) qp.js's qpHkOverlayZBase shared
+         bring-to-front counter, so it must come after both. -->
+    <script src="{{ url_for('static', filename='js/m3ajim.js') }}"></script>
+    <!-- Mailbox + Chat drawers: mailbox.js and chat.js define the modules; side-drawers.js
+         (last) mounts them into the left-edge rail/drawers. Independent of the files above. -->
+    <script src="{{ url_for('static', filename='js/mailbox.js') }}"></script>
+    <script src="{{ url_for('static', filename='js/chat.js') }}"></script>
+    <script src="{{ url_for('static', filename='js/pdf-reader.js') }}"></script>
+    <script src="{{ url_for('static', filename='js/side-drawers.js') }}"></script>
+    <!-- Bookmarks: must load after side-drawers.js (it mounts its button into the rail that file builds). -->
+    <script src="{{ url_for('static', filename='js/bookmarks.js') }}"></script>
+    {% if related_pages_enabled %}<script src="{{ url_for('static', filename='js/related-pages.js') }}"></script>{% endif %}
+    <script src="{{ url_for('static', filename='js/search-history.js') }}"></script>
+</body>
+</html>

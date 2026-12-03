@@ -1,0 +1,15 @@
+{
+  "db_path": "ocr_library.db",
+  "pdf_dirs": [],
+  "id_base": 1000000,
+  "query_key": "",
+  "embed_model": "",
+  "tesseract_path": "",
+  "tessdata_dir": "",
+  "tesseract_lang": "ara",
+  "tesseract_dpi": 200,
+  "tesseract_psm": 3,
+  "lazy_tesseract": true,
+  "binary_prefilter_enabled": true,
+  "binary_prefilter_candidates": 1000
+}
