@@ -608,14 +608,15 @@ var PdfPane = (function() {
             }
 
             layoutGen++;
+            var layoutW = targetWidth();      // read the width ONCE: reading it inside the loop forced a full re-layout per page
             pageEntries.forEach(function(entry) {
                 if (entry.task) { try { entry.task.cancel(); } catch (e) {} entry.task = null; }
                 entry.rendered = false;
                 entry.rendering = false;
                 entry.el.innerHTML = '';
-                var sz = sizeFor(entry);
-                entry.el.style.width = sz.width + 'px';
-                entry.el.style.height = sz.height + 'px';
+                var bs = entry.baseSize || baseSize;
+                entry.el.style.width = layoutW + 'px';
+                entry.el.style.height = (layoutW * (bs.h / bs.w)) + 'px';
                 // Boxes are fractions of the page, so they stay valid; the
                 // layer is simply redrawn when the page renders again.
             });
