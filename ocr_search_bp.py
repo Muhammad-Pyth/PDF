@@ -1048,9 +1048,9 @@ def ocr_structure(ocr_id):
             else:
                 to_pdf[str(pr)] = r['pdf_page']
     toc = []
-    for s in secs:
+    for i, s in enumerate(secs):          # the stored seq can repeat (e.g. many 0s): use the row position as the unique id
         pr, sus = printed_by_pdf.get(s['pdf_page'], (None, False))
-        toc.append({'seq': s['seq'], 'level': s['level'], 'text': s['heading_text'], 'pdf_page': s['pdf_page'],
+        toc.append({'seq': i, 'level': s['level'], 'text': s['heading_text'], 'pdf_page': s['pdf_page'],
                     'printed_page': pr, 'printed_suspect': sus, 'source': s['source']})
     return jsonify({
         'status': 'ok', 'id': ocr_id, 'book_title': b['title'], 'total_pages': b['total_pages'] or len(rows),
@@ -1088,6 +1088,43 @@ def _resolve_ocr_pdf(ocr_id):
     return Path(path), None
 
 
+_FAST_PDF_CHECKED = {}     # path -> (mtime_ns, size) of a PDF already checked/fixed
+
+
+def _ensure_fast_pdf(path_obj, ocr_id=None):
+    """First open of a scanned PDF: if it is still linearized ("fast web view"), de-linearize it once, the same
+    step the relink route does. Otherwise pdf.js downloads the WHOLE file before showing it. PDFs added by the
+    OCR pipeline never pass through the relink route, so this is where they get the fix.
+    The rewrite changes the file's bytes, so its SHA-256 is re-stored in books.file_hash: the OCR pipeline
+    identifies a book by that hash, and without the update it would treat the fixed file as a new book.
+    Never raises."""
+    try:
+        st = path_obj.stat()
+        key, sig = str(path_obj), (st.st_mtime_ns, st.st_size)
+        if _FAST_PDF_CHECKED.get(key) == sig:
+            return
+        with open(path_obj, 'rb') as f:
+            linearized = b'/Linearized' in f.read(2048)
+        if linearized:
+            how = _delinearize(path_obj)
+            if how in ('app', 'local') and ocr_id is not None:
+                import hashlib
+                h = hashlib.sha256()
+                with open(path_obj, 'rb') as f:
+                    for chunk in iter(lambda: f.read(1 << 20), b''):
+                        h.update(chunk)
+                conn = connect()
+                try:
+                    conn.execute("UPDATE books SET file_hash=? WHERE id=?", (h.hexdigest(), from_ocr_id(ocr_id)))
+                    conn.commit()
+                finally:
+                    conn.close()
+        st = path_obj.stat()                          # the rewrite changes mtime/size: remember the new state
+        _FAST_PDF_CHECKED[key] = (st.st_mtime_ns, st.st_size)
+    except Exception as e:
+        print(f"fast-PDF check skipped for {path_obj}: {e}")
+
+
 @ocr_search_bp.route('/api/ocr/books/<int:ocr_id>/pdf_meta')
 def ocr_pdf_meta(ocr_id):
     """Total byte size only, so the viewer can build its PDFDataRangeTransport (a cheap stat())."""
@@ -1096,6 +1133,7 @@ def ocr_pdf_meta(ocr_id):
     path_obj, err = _resolve_ocr_pdf(ocr_id)
     if err:
         return err
+    _ensure_fast_pdf(path_obj, ocr_id)       # before the viewer starts fetching ranges
     return jsonify({'status': 'ok', 'size': path_obj.stat().st_size})
 
 
