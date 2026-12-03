@@ -5650,6 +5650,7 @@ function ocrOpenDocument(d, target, srcEvent) {
         }
     });
     var unclaimed = document.dispatchEvent(ev);   // false when a handler called preventDefault()
+    if (ocrPinnedToc && ocrCurrent.id === d.id && ocrCurrent.page != null) ocrPinnedToc.page = ocrCurrent.page;
     if (!unclaimed) updateOcrCurrentMarks();      // clicking another row on the page already shown fires no page change
     if (unclaimed) ocrShowStatus('لم يُربَط قارئ الوثائق الممسوحة بعد: ' + ocrDocLabel(d));
 }
@@ -5723,7 +5724,15 @@ function renderOcrPanel() {
         var bfrag = document.createDocumentFragment();
         order.forEach(function(key) {
             groups[key].sort(function(a, b) {
-                return arCompare(a.title, b.title) || a.volume.localeCompare(b.volume, 'ar', { numeric: true });
+                // Titles carry the volume word ("... المجلد الثالث"), so comparing full titles put Vol 3 before Vol 2
+                // (ث-ا-ل before ث-ا-ن). Compare the title WITHOUT that phrase first, then the volume NUMBER.
+                var baseA = (a.title || '').replace(/\s+(المجلد|الجزء)\s.*$/, ''), baseB = (b.title || '').replace(/\s+(المجلد|الجزء)\s.*$/, '');
+                var byBase = arCompare(baseA, baseB);
+                if (byBase) return byBase;
+                var va = parseInt(a.volume, 10), vb = parseInt(b.volume, 10);
+                if (!isNaN(va) && !isNaN(vb) && va !== vb) return va - vb;
+                if (isNaN(va) !== isNaN(vb)) return isNaN(va) ? 1 : -1;
+                return arCompare(a.title, b.title) || (a.volume || '').localeCompare(b.volume || '', 'ar', { numeric: true });
             });
             bfrag.appendChild(buildOcrGroupNode(key, groups[key], term));
         });
@@ -5843,7 +5852,7 @@ function renderOcrTocEntries(d, tocWrap, toc, entryFilter) {
     entries.forEach(function(t) {
         var item = ocrEl('div', 'ocr-toc-item');
         item.dataset.seq = t.seq;
-        item.style.paddingInlineStart = (8 + Math.max(0, (t.level || 1) - 1) * 14) + 'px';
+        item.style.paddingInlineStart = '8px';      // no indentation by heading level
         item.appendChild(ocrEl('span', 'ocr-toc-text', t.text));
         item.title = ocrPageLabel(t.printed_page, false, t.pdf_page, d.page_count);
         ocrMakeActivatable(item, function(e) { ocrOpenDocument(d, t, e); });
@@ -6127,6 +6136,7 @@ function activateScannedTab(tab, jump) {
         tab.ocrPdfPage = page;
         if (tab.ocrGone) { tab.ocrGone = false; renderTabStrip(); }
         scannedRefreshTabTitle(tab);
+        if (ocrPinnedToc && ocrPinnedToc.id === id) ocrPinnedToc.until = Date.now() + 2500;
         setOcrCurrentPage(id, page);
         ocrRevealDocument(id);
         if (s.pdf_missing) {
