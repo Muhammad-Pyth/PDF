@@ -80,7 +80,7 @@ VEC_CHUNK = 64   # sqlite-vec chunk_size (multiple of 8): it reserves whole chun
 DEFAULT_PROMPT = """You are transcribing ONE page of a classical Arabic book from a scanned image.
 Return JSON with these fields:
 - "text": the full page transcribed exactly as printed, in reading order. Keep all diacritics (tashkeel), punctuation, Quranic marks and line breaks. Keep headings inside the text too. Put footnotes at the end, separated by a line containing only "---". Never correct, modernize, complete, translate or re-spell anything, even if it looks like an error. If you cannot read a word with confidence, write [?] instead of guessing: a wrong guess is worse than [?]. This includes decorative or calligraphic title lettering you cannot read reliably.
-- "headings": chapter/section headings that appear on this page, in order, each as {"text": exact heading text, "level": 1, 2 or 3}. Cover, title, copyright and dedication pages have NO headings: return an empty list for them. Level 1 = كتاب, part titles and front-matter titles (مقدمة, تقديم, فهرس المحتويات); level 2 = باب; level 3 = فصل, مسألة or other minor headings. Only standalone titled lines count. Never invent headings and ignore running page headers. Use an empty list if there are none.
+- "headings": chapter/section headings that appear on this page, in order, each as {"text": exact heading text, "level": 1, 2 or 3}. Cover, title, copyright and dedication pages have NO headings: return an empty list for them. Level 1 = كتاب, part titles and front-matter titles (مقدمة, تقديم, فهرس المحتويات); level 2 = باب; level 3 = فصل, مسألة or other minor headings. Only standalone titled lines count. Never invent headings and ignore running page headers: the book title or author name printed at the top or bottom of the page (often in a decorative frame beside the page number) is NOT a heading, even if it starts with كتاب. Use an empty list if there are none.
 - "printed_page": the page number printed in the header or footer margin, exactly as printed, or null if none is visible. Ignore footnote numbers, bracketed series numbers and ISBN/catalog numbers.
 Output JSON only."""
 
@@ -188,6 +188,17 @@ NORMALIZER_ID = "app-v1"
 # queries typed in the app match text_norm here. Two deliberate additions: whitespace is collapsed
 # (so trigram search works across line breaks) and Quranic annotation marks are stripped.
 _DIGIT_MAP = {**{0x0660 + i: 0x30 + i for i in range(10)}, **{0x06F0 + i: 0x30 + i for i in range(10)}}
+
+
+def is_book_title(h, title):
+    """True if heading h is just the book's own name (running header misread as a heading; tolerant of OCR slips)."""
+    import difflib
+    def core(x):
+        x = normalize(x).replace("\u0651", "")
+        x = re.sub(r"\b(كتاب|المجلد|الجزء|المجلد|الاول|الثاني|الثالث|الرابع|الخامس|السادس|السابع|الثامن|التاسع|العاشر)\b", " ", x)
+        return re.sub(r"\s+", " ", x).strip()
+    a, b = core(h), core(title)
+    return bool(a and b) and difflib.SequenceMatcher(None, a, b).ratio() >= 0.8
 
 
 def normalize(s):
@@ -410,6 +421,37 @@ def open_db(path):
     return db, warnings
 
 
+def clean_book_title_headings(path):
+    """One-off: delete model-read headings that are just the book's own name (running header misread as a heading),
+    then rebuild the heading context (h1..h3) of the affected books. No API calls."""
+    db, _ = open_db(path)
+    removed = 0
+    touched = set()
+    for bid, title in db.execute("SELECT id, title FROM books").fetchall():
+        for sid, txt in db.execute("SELECT id, heading_text FROM sections WHERE book_id=? AND source='gemini'",
+                                   (bid,)).fetchall():
+            if is_book_title(txt, title or ""):
+                db.execute("DELETE FROM sections WHERE id=?", (sid,))
+                removed += 1
+                touched.add(bid)
+    for bid in touched:
+        has = lambda s: db.execute("SELECT 1 FROM sections WHERE book_id=? AND source=? LIMIT 1", (bid, s)).fetchone()
+        src = "pdf_outline" if has("pdf_outline") else "toc" if has("toc") else "gemini"
+        by_page = defaultdict(list)
+        for pg, lvl, txt in db.execute("SELECT pdf_page, level, heading_text FROM sections WHERE book_id=? AND source=? "
+                                       "ORDER BY pdf_page, seq", (bid, src)):
+            by_page[pg].append((lvl, txt))
+        state = [None, None, None]
+        for (pg,) in db.execute("SELECT pdf_page FROM pages WHERE book_id=? ORDER BY pdf_page", (bid,)).fetchall():
+            for lvl, txt in by_page.get(pg, []):
+                state[lvl - 1] = txt
+                for j in range(lvl, 3):
+                    state[j] = None
+            db.execute("UPDATE pages SET h1=?,h2=?,h3=? WHERE book_id=? AND pdf_page=?", (*state, bid, pg))
+    db.commit()
+    return removed
+
+
 def renormalize_db(path):
     """Recompute every search-text column from the stored raw OCR (no API calls) and rebuild the FTS indexes.
     (Tesseract word boxes need nothing: only the raw word is stored and it is normalized on load.)"""
@@ -493,7 +535,7 @@ def thinking_config(cfg):
 
 def call_gemini(cfg, img_b64, stop, log, prompt=None, schema=None):
     url = f"{cfg['base_url'].rstrip('/')}/models/{cfg['model']}:generateContent"
-    headers = {"x-goog-api-key": cfg["api_key"], "Content-Type": "application/json"}
+    ks = cfg.get("ks")                         # key pool (None = the single API key)
     body = {
         "contents": [{"parts": [
             {"inline_data": {"mime_type": "image/png", "data": img_b64}},
@@ -511,9 +553,19 @@ def call_gemini(cfg, img_b64, stop, log, prompt=None, schema=None):
     if tc:
         body["generationConfig"]["thinkingConfig"] = tc
     last = ""
-    for attempt in range(cfg["retries"] + 1):
+    spun = 0
+    attempt = -1
+    while attempt < cfg["retries"]:
+        attempt += 1
         if stop.is_set():
             raise InterruptedError()
+        try:
+            key, kidx = ks.take() if ks else (cfg["api_key"], 0)
+        except _AllKeysExhausted:
+            if "429" in last:
+                raise QuotaExhausted(last)
+            raise FatalError(last or "no usable API key")
+        headers = {"x-goog-api-key": key, "Content-Type": "application/json"}
         wait = min(30 * 2 ** attempt, 300)
         while True:                               # honour a back-off set by any worker
             with _GATE_LOCK:
@@ -531,13 +583,31 @@ def call_gemini(cfg, img_b64, stop, log, prompt=None, schema=None):
                 return r.json()
             txt = r.text
             last = f"HTTP {r.status_code}: {txt[:200]}"
-            if r.status_code in (401, 403, 404) or (r.status_code == 400 and "API key" in txt):
+            if r.status_code == 404:
+                raise FatalError(last)
+            if ks and (r.status_code in (401, 403) or (r.status_code == 400 and "API key" in txt)):
+                if ks.retire(kidx):
+                    log(f"key #{kidx + 1} of {len(ks.keys)} refused: {last[:120]}", "WARN")
+                attempt -= 1                   # retry at once with the next key
+                continue
+            if r.status_code in (401, 403) or (r.status_code == 400 and "API key" in txt):
                 raise FatalError(last)
             if r.status_code == 400:
                 raise PageError(last)
             if r.status_code == 429:
+                if ks and "PerDay" in txt:
+                    if ks.retire(kidx):
+                        log(f"key #{kidx + 1} of {len(ks.keys)} out of daily quota", "WARN")
+                    attempt -= 1
+                    continue
                 if "PerDay" in txt:
                     raise QuotaExhausted(last)
+                if ks and spun < ks.live() - 1:      # per-minute limit: try the next key before waiting
+                    spun += 1
+                    ks.rotate(kidx)
+                    attempt -= 1
+                    continue
+                spun = 0
                 m = re.search(r'"retryDelay":\s*"(\d+(?:\.\d+)?)s"', txt)
                 if m:
                     wait = min(float(m.group(1)) + 2, 300)
@@ -814,6 +884,9 @@ class Worker(threading.Thread):
         self.tok_think += res.get("tthink") or 0
         self.save_page(bid, pno, label, "done", None, res)
         db.execute("DELETE FROM sections WHERE book_id=? AND pdf_page=? AND source='gemini'", (bid, pno))
+        row = db.execute("SELECT title FROM books WHERE id=?", (bid,)).fetchone()
+        btitle = row[0] if row else ""
+        res["headings"] = [(t, l) for t, l in res["headings"] if not (btitle and is_book_title(t, btitle))]
         for seq, (t, lvl) in enumerate(res["headings"]):
             db.execute("INSERT INTO sections(book_id,pdf_page,seq,level,heading_text,heading_norm,source)"
                        " VALUES(?,?,?,?,?,?,'gemini')", (bid, pno, seq, lvl, t, normalize(t)))
@@ -1002,11 +1075,18 @@ class Worker(threading.Thread):
             shared = bool(ents)
         if not ents:
             return
-        body_start = 0 if shared else max(e[5] for e in ents)
+        # Body = the pages on the far side of the book's own TOC: after it for a front TOC, before it for a
+        # back TOC (TOC pages in the second half of the PDF). A shared index volume has its own pages elsewhere.
+        toc_lo = 0 if shared else min(e[5] for e in ents)
+        toc_hi = 0 if shared else max(e[5] for e in ents)
+        last_pg = db.execute("SELECT MAX(pdf_page) FROM pages WHERE book_id=?", (bid,)).fetchone()[0] or 0
+        toc_at_back = (not shared) and toc_lo > last_pg / 2
         pages, by_printed, by_inf = {}, {}, {}
         for p, raw, inf, pi, sus in db.execute(
                 "SELECT pdf_page,text_raw,printed_inferred,printed_int,printed_suspect FROM pages "
-                "WHERE book_id=? AND status='done' AND pdf_page>? ORDER BY pdf_page", (bid, body_start)):
+                "WHERE book_id=? AND status='done' AND pdf_page>0 ORDER BY pdf_page", (bid,)):
+            if not shared and (p >= toc_lo if toc_at_back else p <= toc_hi):
+                continue
             pages[p] = [match_norm(ln) for ln in (raw or "").splitlines() if ln.strip()]
             if pi is not None and not sus:
                 by_printed.setdefault(pi, p)
@@ -1392,6 +1472,40 @@ class _Keys:
         self.i = (self.i + 1) % max(1, len(self.keys))
 
 
+class _SharedKeys(_Keys):
+    """Key pool shared by the OCR workers (threads). A key refused or out of daily quota is retired for the run."""
+
+    def __init__(self, keys):
+        super().__init__(keys)
+        self.lock = threading.Lock()
+
+    def take(self):
+        with self.lock:
+            key = self.current()              # raises _AllKeysExhausted when every key is retired
+            return key, self.i
+
+    def live(self):
+        with self.lock:
+            return len(self.keys) - len(self.dead)
+
+    def retire(self, idx):
+        """True only for the first worker to report this key (the others just pick up the next one)."""
+        with self.lock:
+            if idx == self.i and idx not in self.dead:
+                self.exhaust()
+                return True
+            return False
+
+    def rotate(self, idx):
+        """Per-minute limit: move to the next live key without retiring this one."""
+        with self.lock:
+            if idx == self.i:
+                for _ in range(len(self.keys)):
+                    self.i = (self.i + 1) % len(self.keys)
+                    if self.i not in self.dead:
+                        break
+
+
 class EmbedWorker(threading.Thread):
     """Embeds every finished page that has no up-to-date vector (resumable: pages are matched by text hash).
     cfg: db_path, base_url, embed_keys[list], embed_model, embed_batch, embed_sleep, embed_max_chars,
@@ -1660,10 +1774,12 @@ class App:
         ttk.Checkbutton(f, text="Remember key (plain text in config)", variable=self.v_remember
                         ).grid(row=0, column=2, sticky="w", **pad)
         ttk.Label(f, text="Base URL").grid(row=1, column=0, sticky="w", **pad)
-        ttk.Entry(f, textvariable=self.v_url).grid(row=1, column=1, columnspan=2, sticky="ew", **pad)
-        ttk.Label(f, text="Model").grid(row=2, column=0, sticky="w", **pad)
-        ttk.Entry(f, textvariable=self.v_model).grid(row=2, column=1, sticky="ew", **pad)
-        ttk.Button(f, text="Test connection", command=self.test_conn).grid(row=2, column=2, **pad)
+        ttk.Entry(f, textvariable=self.v_url).grid(row=1, column=1, sticky="ew", **pad)
+        mrow = ttk.Frame(f)
+        mrow.grid(row=1, column=2, sticky="w")
+        ttk.Label(mrow, text="Model").pack(side="left", **pad)
+        ttk.Entry(mrow, textvariable=self.v_model, width=24).pack(side="left", **pad)
+        ttk.Button(mrow, text="Test connection", command=self.test_conn).pack(side="left", **pad)
 
         f = ttk.LabelFrame(r, text="PDF books (queue - processed top to bottom; drop PDFs or folders here)")
         f.pack(fill="both", **pad)
@@ -1680,8 +1796,10 @@ class App:
         b = ttk.Frame(f)
         b.pack(side="right", fill="y")
         ttk.Button(b, text="Add PDFs...", command=self.add_files).pack(fill="x", **pad)
-        ttk.Button(b, text="Move up", command=lambda: self.move_selected(-1)).pack(fill="x", **pad)
-        ttk.Button(b, text="Move down", command=lambda: self.move_selected(1)).pack(fill="x", **pad)
+        ud = ttk.Frame(b)
+        ud.pack(fill="x")
+        ttk.Button(ud, text="Up", width=6, command=lambda: self.move_selected(-1)).pack(side="left", expand=True, fill="x", **pad)
+        ttk.Button(ud, text="Down", width=6, command=lambda: self.move_selected(1)).pack(side="left", expand=True, fill="x", **pad)
         ttk.Button(b, text="Edit metadata", command=self.edit_meta).pack(fill="x", **pad)
         ttk.Button(b, text="Remove", command=self.remove_files).pack(fill="x", **pad)
 
@@ -1752,7 +1870,7 @@ class App:
         self.btn_rebuild.pack(side="left", **pad)
 
         f = ttk.LabelFrame(r, text="OCR prompt (editable)")
-        f.pack(fill="x", **pad)
+        self.prompt_frame = f                      # shown/hidden by the "Show prompt" checkbox (starts hidden)
         self.txt_prompt = scrolledtext.ScrolledText(f, height=6, wrap="word", **self._txt_style)
         self.txt_prompt.insert("1.0", self.prompt_text)
         self.txt_prompt.pack(fill="x", padx=6, pady=3)
@@ -1760,6 +1878,7 @@ class App:
 
         f = ttk.Frame(r)
         f.pack(fill="x", **pad)
+        self.run_row = f
         self.btn_start = ttk.Button(f, text="Start / Resume", command=self.start)
         self.btn_start.pack(side="left", **pad)
         self.btn_stop = ttk.Button(f, text="Stop", command=self.stop, state="disabled")
@@ -1768,16 +1887,25 @@ class App:
         self.bar.pack(side="left", fill="x", expand=True, **pad)
         self.lbl = ttk.Label(f, text="Idle", width=48, anchor="w")
         self.lbl.pack(side="left", **pad)
+        self.v_showprompt = tk.BooleanVar(value=False)
+        ttk.Button(f, text="Pop out log", command=self.pop_log).pack(side="right", **pad)
+        ttk.Checkbutton(f, text="Show prompt", variable=self.v_showprompt,
+                        command=self.toggle_prompt).pack(side="right", **pad)
 
         f = ttk.LabelFrame(r, text="Log")
         f.pack(fill="both", expand=True, **pad)
         self.log_win = self.log_big = None
-        ttk.Button(f, text="Pop out log", command=self.pop_log).pack(anchor="e", padx=6, pady=(2, 0))
-        self.log_box = scrolledtext.ScrolledText(f, height=12, state="disabled", wrap="word", **self._txt_style)
+        self.log_box = scrolledtext.ScrolledText(f, height=14, state="disabled", wrap="word", **self._txt_style)
         self.log_box.pack(fill="both", expand=True, padx=6, pady=3)
         self.log_box.tag_config("INFO", foreground="#0b5d5e")
         self.log_box.tag_config("WARN", foreground="#c2570c")
         self.log_box.tag_config("ERROR", foreground="#b3261e", background="#ffe9d6")
+
+    def toggle_prompt(self):
+        if self.v_showprompt.get():
+            self.prompt_frame.pack(fill="x", before=self.run_row, padx=6, pady=3)
+        else:
+            self.prompt_frame.pack_forget()
 
     def pop_log(self):
         """Separate, freely resizable window that mirrors the log (history + live)."""
@@ -2005,6 +2133,11 @@ class App:
             if not cfg[k]:
                 messagebox.showerror("Missing input", f"{label} is required.")
                 return None
+        pool = []                      # the API key first, then the Embeddings pool (same rotation as embeddings)
+        for k in split_keys(cfg["api_key"]) + split_keys(self.v_ekeys.get()):
+            if k not in pool:
+                pool.append(k)
+        cfg["ks"] = _SharedKeys(pool)
         return cfg
 
     def ui_log(self, level, msg):
@@ -2507,6 +2640,9 @@ def headless_embed(rebuild):
 
 
 if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] == "--clean-headings":     # headless: python script.py --clean-headings file.db
+        print(f"Removed {clean_book_title_headings(sys.argv[2])} book-title headings")
+        sys.exit(0)
     if len(sys.argv) == 3 and sys.argv[1] == "--renormalize":      # headless: python script.py --renormalize file.db
         print(f"Re-normalized {renormalize_db(sys.argv[2])} pages")
     elif "--embed" in sys.argv:                                    # headless embeddings run
