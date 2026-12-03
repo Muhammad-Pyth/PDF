@@ -801,6 +801,23 @@ def ocr_books():
         for r in rows]})
 
 
+def _toc_sources(conn, book_id):
+    """Which `sections` sources to show for a book: pdf_outline and gemini rows together when either exists;
+    `toc` rows only as a fallback when the book has neither. Returns a tuple of source names (never empty)."""
+    try:
+        have = {r[0] for r in conn.execute("SELECT DISTINCT source FROM sections WHERE book_id=?", (book_id,))}
+    except sqlite3.OperationalError:                    # pipeline has not produced sections yet
+        return ('',)
+    pick = tuple(x for x in ('pdf_outline', 'gemini') if x in have)
+    if not pick and 'toc' in have:
+        pick = ('toc',)
+    return pick or ('',)
+
+
+def _in(srcs):
+    return "(" + ",".join("?" * len(srcs)) + ")"
+
+
 @ocr_search_bp.route('/api/ocr/page/<int:book_id>/<int:pdf_page>')
 def ocr_page(book_id, pdf_page):
     if not os.path.isfile(cfg()['db_path']):
@@ -812,8 +829,10 @@ def ocr_page(book_id, pdf_page):
                             WHERE p.book_id=? AND p.pdf_page=?""", (book_id, pdf_page)).fetchone()
         if not r:
             return jsonify({'status': 'error', 'message': 'page not found'}), 404
+        _srcs = _toc_sources(conn, book_id)
         heads = conn.execute("SELECT level, heading_text, source FROM sections WHERE book_id=? AND pdf_page=? "
-                             "ORDER BY seq", (book_id, pdf_page)).fetchall()
+                             "AND source IN " + _in(_srcs) + " ORDER BY pdf_page, CASE source WHEN 'pdf_outline' THEN 0 WHEN 'gemini' THEN 1 ELSE 2 END, seq",
+                             (book_id, pdf_page, *_srcs)).fetchall()
     finally:
         conn.close()
     pdf = resolve_pdf(r['file_path'], r['file_name'])
@@ -1029,8 +1048,10 @@ def ocr_structure(ocr_id):
         pages = conn.execute("SELECT pdf_page, printed_int, printed_inferred, printed_suspect FROM pages "
                              "WHERE book_id=? ORDER BY pdf_page", (b['id'],)).fetchall()
         try:
+            _srcs = _toc_sources(conn, b['id'])
             secs = conn.execute("SELECT seq, level, heading_text, pdf_page, source FROM sections "
-                                "WHERE book_id=? ORDER BY seq", (b['id'],)).fetchall()
+                                "WHERE book_id=? AND source IN " + _in(_srcs) + " ORDER BY pdf_page, CASE source WHEN 'pdf_outline' THEN 0 WHEN 'gemini' THEN 1 ELSE 2 END, seq",
+                                (b['id'], *_srcs)).fetchall()
         except sqlite3.OperationalError:                # pipeline has not produced sections yet
             secs = []
     finally:
@@ -1479,8 +1500,10 @@ def read_sections(conn, db_id):
     ([] when the pipeline has not produced sections yet)."""
     conn.row_factory = sqlite3.Row
     try:
-        rows = conn.execute("SELECT id, seq, level, heading_text, pdf_page FROM sections WHERE book_id=? ORDER BY seq",
-                            (int(db_id),)).fetchall()
+        _srcs = _toc_sources(conn, int(db_id))
+        rows = conn.execute("SELECT id, seq, level, heading_text, pdf_page FROM sections "
+                            "WHERE book_id=? AND source IN " + _in(_srcs) + " ORDER BY pdf_page, CASE source WHEN 'pdf_outline' THEN 0 WHEN 'gemini' THEN 1 ELSE 2 END, seq",
+                            (int(db_id), *_srcs)).fetchall()
     except sqlite3.OperationalError:
         return []
     return [{'id': r['id'], 'seq': r['seq'], 'level': r['level'] or 1, 'text': r['heading_text'] or '',
