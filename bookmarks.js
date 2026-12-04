@@ -386,10 +386,13 @@
 
     function scannedTabNow() { return (typeof getScannedTab === 'function') ? getScannedTab() : null; }
 
+    // Older bookmarks stored the label with the Latin word "PDF": shown as بي دي إف (digits are converted by digits.js).
+    function showLabel(l) { return String(l || '').replace(/PDF\s*(\d+)/g, '\u0628\u064A \u062F\u064A \u0625\u0641 $1'); }
+
     function scannedLabel(docId, pdfPage) {
         var info = (typeof ocrPageInfo === 'function') ? ocrPageInfo(docId, pdfPage) : null;
-        if (info && info.printed != null && !info.suspect) return 'ص ' + info.printed + ' (PDF ' + pdfPage + ')';
-        return 'PDF ' + pdfPage;
+        if (info && info.printed != null && !info.suspect) return 'ص ' + info.printed + ' (بي دي إف ' + pdfPage + ')';
+        return 'بي دي إف ' + pdfPage;
     }
 
     function scannedHeading(docId, pdfPage) {
@@ -414,6 +417,12 @@
         var docId = tab.bookId;
         var info = (typeof ocrPageInfo === 'function') ? ocrPageInfo(docId, page) : null;
         var res = (typeof resolveDocInfo === 'function') ? resolveDocInfo(docId) : null;
+        // Where on the page the click landed, as a 0..1 fraction of the page height (null = unknown).
+        var yFrac = null;
+        try {
+            var rc = ph.getBoundingClientRect();
+            if (rc.height > 0) yFrac = Math.round(Math.min(1, Math.max(0, (evt.clientY - rc.top) / rc.height)) * 1000) / 1000;
+        } catch (e) { yFrac = null; }
         return {
             kind: 'scanned',
             el: ph,
@@ -421,11 +430,32 @@
             ref_key: 'scanned:' + docId + ':' + page,
             ref: { book_id: docId, pdf_page: page,
                    printed_page: (info && info.printed != null) ? info.printed : null,
-                   printed_suspect: !!(info && info.suspect) },
+                   printed_suspect: !!(info && info.suspect), y: yFrac },
             title: (res && res.title) || tab.title || '',
             label: scannedLabel(docId, page),
             snippet: scannedHeading(docId, page)
         };
+    }
+
+    // Pin height inside its page: the saved click height (ref.y, 0..1); old bookmarks without it stay at the top.
+    function scannedPlacePin(m, bm) {
+        var y = (bm && bm.ref) ? parseFloat(bm.ref.y) : NaN;
+        if (isNaN(y)) { m.style.top = ''; return; }
+        y = Math.min(1, Math.max(0, y));
+        m.style.top = 'max(4px, min(calc(' + (y * 100).toFixed(2) + '% - 12px), calc(100% - 34px)))';
+    }
+
+    // Scroll so the pin is in view; repeated once shortly after unless the person has already scrolled or clicked,
+    // because the open-at-page scroll may still be running.
+    function scannedScrollTo(m) {
+        var moved = false, evs = ['wheel', 'touchstart', 'keydown', 'mousedown'];
+        function stop() { moved = true; }
+        evs.forEach(function (n) { window.addEventListener(n, stop, { passive: true }); });
+        m.scrollIntoView({ block: 'center', behavior: 'instant' });
+        setTimeout(function () {
+            evs.forEach(function (n) { window.removeEventListener(n, stop); });
+            if (!moved && m.isConnected) m.scrollIntoView({ block: 'center', behavior: 'instant' });
+        }, 700);
     }
 
     function scannedDecorate() {
@@ -450,9 +480,11 @@
             var holder = content.querySelector('.pdf-page-placeholder[data-page-num="' + key + '"]');
             if (!holder) continue;
             var have = holder.querySelector('.bk-pin');
+            if (have) scannedPlacePin(have, wanted[key]);
             if (have) { have.firstChild.setAttribute('title', wanted[key].note ? wanted[key].note : 'مثبّت'); continue; }
             var m = makeMarker(wanted[key]);
             m.className += ' bk-pin-scanned';
+            scannedPlacePin(m, wanted[key]);
             holder.appendChild(m);
         }
     }
@@ -470,6 +502,7 @@
             setTimeout(function f() {
                 var m = markerFor(bm.id);
                 if (m && scannedTabNow()) {
+                    if (r.y != null && !isNaN(parseFloat(r.y))) scannedScrollTo(m);
                     m.classList.remove('bk-flash');
                     void m.offsetWidth;
                     m.classList.add('bk-flash');
@@ -631,7 +664,7 @@
         var bm = findById(id);
         if (!bm) return;
         popEl = mk('div', 'bk-pop');
-        popEl.appendChild(mk('div', 'bk-pop-head', (bm.title ? bm.title + ' · ' : '') + (bm.label || '') +
+        popEl.appendChild(mk('div', 'bk-pop-head', (bm.title ? bm.title + ' · ' : '') + showLabel(bm.label) +
             (bm.snippet ? ' — ' + bm.snippet.slice(0, 40) : '')));
         var ta = mk('textarea');
         ta.placeholder = 'ملاحظة (اختياري)';
@@ -766,7 +799,7 @@
         var shown = 0;
         store.forEach(function (bm) {
             if (kind && bm.kind !== kind) return;
-            if (q && normalize(bm.title + ' ' + bm.label + ' ' + bm.snippet + ' ' + bm.note).indexOf(q) < 0) return;
+            if (q && normalize(bm.title + ' ' + showLabel(bm.label) + ' ' + bm.snippet + ' ' + bm.note).indexOf(q) < 0) return;
             shown++;
 
             var row = mk('div', 'bk-row');
@@ -774,7 +807,7 @@
             var res = (providers[bm.kind] && providers[bm.kind].resolve) ? providers[bm.kind].resolve(bm) : null;
             var title = mk('div', 'bk-row-title', (res && res.title) || bm.title || kindLabel(bm.kind));
             if (res && res.gone) { row.className += ' bk-row-gone'; title.appendChild(mk('span', 'bk-row-label', 'محذوف')); }
-            if (bm.label) title.appendChild(mk('span', 'bk-row-label', bm.label));
+            if (bm.label) title.appendChild(mk('span', 'bk-row-label', showLabel(bm.label)));
             main.appendChild(title);
             if (bm.snippet) main.appendChild(mk('div', 'bk-row-snippet', bm.snippet));
             if (bm.note) main.appendChild(mk('div', 'bk-row-note', bm.note));
@@ -943,7 +976,8 @@
         st.textContent = '.bk-pin.bk-pin-scanned{position:absolute!important;top:4px;right:6px;left:auto;width:24px;height:34px;' +
             'display:block!important;z-index:6;cursor:pointer;color:var(--accent,#8b6914)}' +
             '.bk-pin.bk-pin-scanned .bk-pin-icon{position:absolute!important;top:12px;right:0;left:auto}' +
-            '.bk-row-gone{opacity:.6}';
+            '.bk-row-gone{opacity:.6}' +
+            '.bk-row-label{display:inline-block;margin-inline-start:.6em;font-size:.85em;opacity:.75;white-space:nowrap}';
         document.head.appendChild(st);
         mountRail(0);
         load();
