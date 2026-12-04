@@ -62,6 +62,7 @@
 //   ocrPdfPage: number|null,            // 1-based PDF page the viewer is on. Always a PDF page, NEVER a printed
 //     page: printed numbers are only ever derived from it (structure.pages) for display and search.
 //   ocrZoom: number,                    // zoom multiplier on the fit-width size (1 = fit width)
+//   ocrOffset: number,                  // how far down the current PDF page the view's top edge sits (0..0.99, fraction of the page height); restores the exact scroll spot
 //   ocrTextPanel: boolean,              // machine-extracted text side panel open (off by default)
 //   ocrHighlight: boolean,              // highlight the searched words on the page (on by default)
 //   ocrQuery: string|null,              // the search query to highlight, as typed ("quotes" = exact phrase)
@@ -99,6 +100,7 @@ function makeEmptyTab() {
         treeState: null,
         ocrPdfPage: null,
         ocrZoom: 1,
+        ocrOffset: 0,
         ocrTextPanel: false,
         ocrHighlight: true,
         ocrQuery: null,
