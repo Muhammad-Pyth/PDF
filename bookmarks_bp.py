@@ -113,6 +113,13 @@ def _validate_scanned(ref, ref_key):
         except (TypeError, ValueError):
             ref['printed_page'] = None
     ref['printed_suspect'] = bool(ref.get('printed_suspect'))
+    try:                                   # click height on the page, 0..1 (optional)
+        y = float(ref.get('y'))
+        if y != y:
+            raise ValueError
+        ref['y'] = round(min(1.0, max(0.0, y)), 4)
+    except (TypeError, ValueError):
+        ref.pop('y', None)
     return None
 
 
