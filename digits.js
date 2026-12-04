@@ -37,7 +37,7 @@
 
     // ── DOM conversion (text nodes only) ──
     var SCOPE = '#reader, #sidebar, #cat-curtain, #ocr-curtain, #tab-strip, #pdf-pane, ' +
-                '#qp-overlay, #hk-overlay, .ai-source-slides-wrap';
+                '#qp-overlay, #hk-overlay, .ai-source-slides-wrap, #bk-overlay, .bk-pop';
     var SKIP_TAGS = { SCRIPT: 1, STYLE: 1, TEXTAREA: 1, INPUT: 1, NOSCRIPT: 1 };
 
     function inSkippedElement(node) {
