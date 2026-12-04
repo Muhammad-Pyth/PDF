@@ -301,12 +301,16 @@ var PdfPane = (function() {
                 var vp1 = firstPage.getViewport({ scale: 1 });
                 baseSize = { w: vp1.width, h: vp1.height };
 
+                // All placeholders share page 1's estimated size, so measure ONCE and add them in a single
+                // go (measuring inside the loop forced the browser to redo the layout for every page).
+                var frag = document.createDocumentFragment();
+                var sz = sizeFor({ baseSize: null });
                 for (var i = 1; i <= pdfDoc.numPages; i++) {
                     var el = document.createElement('div');
                     el.className = 'pdf-page-placeholder';
                     el.dataset.pageNum = String(i);
                     el.style.position = 'relative'; // anchors the highlight overlay
-                    content.appendChild(el);
+                    frag.appendChild(el);
 
                     // baseSize on the entry is null until this page actually
                     // renders (then it holds its real unscaled size); until
@@ -316,11 +320,11 @@ var PdfPane = (function() {
                         rendered: false, rendering: false, task: null,
                         hlBoxes: null, hlDone: false, hlPending: false
                     };
-                    var sz = sizeFor(entry);
                     el.style.width = sz.width + 'px';
                     el.style.height = sz.height + 'px';
                     pageEntries.push(entry);
                 }
+                content.appendChild(frag);
 
                 setupPageObserver();
             });
@@ -647,7 +651,7 @@ var PdfPane = (function() {
         // chunk, so no response is ever big/PDF-shaped enough to look like a
         // downloadable file, and memory use stays proportional to what's
         // actually being viewed.
-        function load(id, initialPage) {
+        function load(id, initialPage, initialFrac) {
             ensureConfigured();
             if (!window.pdfjsLib) {
                 return Promise.reject(new Error('pdfjsLib not loaded'));
@@ -655,7 +659,7 @@ var PdfPane = (function() {
             var baseUrl = baseUrlFor(id);
             if (currentPath === baseUrl && pdfDoc) {
                 // Same document already loaded -- just jump, no reload.
-                return goToPage(initialPage || 1);
+                return goToPage(initialPage || 1, initialFrac);
             }
             currentPath = baseUrl;
             currentId = id;
@@ -756,7 +760,7 @@ var PdfPane = (function() {
                     return buildPlaceholders().then(function() {
                         if (currentPath !== baseUrl) return;
                         setHighlightsEnabled(highlightsOn);        // re-applies the hidden class to the (new) content
-                        return goToPage(initialPage || 1);
+                        return goToPage(initialPage || 1, initialFrac);
                     });
                 });
         }
@@ -768,13 +772,28 @@ var PdfPane = (function() {
         // and the IntersectionObserver renders it as soon as it comes near
         // the viewport as a result of this scroll, exactly as if the user
         // had scrolled there by hand.
-        function goToPage(pageNum) {
+        function goToPage(pageNum, frac) {
             if (!pdfDoc) return Promise.resolve();
             var entry = pageEntries[pageNum - 1];
             if (!entry) return Promise.resolve();
 
             entry.el.scrollIntoView({ block: 'start', behavior: 'auto' });
+            // Optional: how far down the page to start, as a fraction of the page's height (0 = its top edge).
+            if (frac > 0 && entry.el.offsetHeight) container.scrollTop += frac * entry.el.offsetHeight;
             return Promise.resolve();
+        }
+
+        // Where the reader is right now: the page at the top of the view and how far down that page the top
+        // edge sits (0..0.99), so the exact spot can be restored later at any zoom or window size.
+        function getScrollAnchor() {
+            var page = currentPageNum;
+            var entry = page ? pageEntries[page - 1] : null;
+            if (!entry || !container.clientWidth || !entry.el.offsetHeight) return null;   // nothing built yet, or hidden
+            var top = entry.el.getBoundingClientRect().top - container.getBoundingClientRect().top;
+            var frac = -top / entry.el.offsetHeight;
+            if (!(frac > 0)) frac = 0;
+            if (frac > 0.99) frac = 0.99;
+            return { page: page, frac: frac };
         }
 
         // Fully tears down the current document (called when the toggle is
@@ -822,6 +841,7 @@ var PdfPane = (function() {
             unload: unload,
             isLoaded: function() { return pdfDoc !== null; },
             getCurrentPage: function() { return currentPageNum; },
+            getScrollAnchor: getScrollAnchor,
             getPageCount: function() { return pdfDoc ? pdfDoc.numPages : 0; },
             setZoom: setZoom,
             zoomBy: zoomBy,
