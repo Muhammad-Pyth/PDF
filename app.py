@@ -202,7 +202,8 @@ class _LogTee:
                 # request/response pair carrying no information beyond
                 # "still running," logged once per second for as long as
                 # the job runs. Filtered here for the same reason.
-                if any(p in line for p in ('/api/logs', '/api/embed/status', '/api/import_toc_all/status', '/api/crosswalk/build_status')):
+                if any(p in line for p in ('/api/logs', '/api/embed/status', '/api/import_toc_all/status', '/api/crosswalk/build_status',
+                                       '/api/ocr/library/version')):
                     continue
                 # http.server's own idle-connection message (a browser opened a
                 # socket and sent nothing before it timed out) -- harmless noise.
@@ -437,6 +438,7 @@ _UI_STATE_DEFAULTS = {
     'cat_curtain_width': None,
     'cat_curtain_open': False,
     'ocr_curtain_width': None,          # OCR curtain (المقالات والكتب الممسوحة): own width, like cat_curtain_width
+    'ocr_group_mode': 'author',         # OCR curtain: how الكتب are grouped ('author' | 'category')
     'ocr_curtain_open': False,          # OCR curtain: remembered open state (global, not per-tab)
     'ocr_zoom': None,                   # scanned reader: last zoom/fit chosen via the toolbar buttons (global, float; None -> fit width)
     'sidebar_collapsed': False,
