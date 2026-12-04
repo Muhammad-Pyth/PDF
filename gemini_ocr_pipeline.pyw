@@ -74,13 +74,13 @@ APP_DIR = os.path.dirname(os.path.abspath(__file__))
 CFG_PATH = os.path.join(APP_DIR, "ocr_pipeline_config.json")
 DEFAULT_URL = "https://generativelanguage.googleapis.com/v1beta"
 
-PROMPT_REV = 2  # bump to replace a saved prompt in the config file
+PROMPT_REV = 3  # bump to replace a saved prompt in the config file
 VEC_CHUNK = 64   # sqlite-vec chunk_size (multiple of 8): it reserves whole chunks PER BOOK, so keep it small
 
 DEFAULT_PROMPT = """You are transcribing ONE page of a classical Arabic book from a scanned image.
 Return JSON with these fields:
 - "text": the full page transcribed exactly as printed, in reading order. Keep all diacritics (tashkeel), punctuation, Quranic marks and line breaks. Keep headings inside the text too. Put footnotes at the end, separated by a line containing only "---". Never correct, modernize, complete, translate or re-spell anything, even if it looks like an error. If you cannot read a word with confidence, write [?] instead of guessing: a wrong guess is worse than [?]. This includes decorative or calligraphic title lettering you cannot read reliably.
-- "headings": chapter/section headings that appear on this page, in order, each as {"text": exact heading text, "level": 1, 2 or 3}. Cover, title, copyright and dedication pages have NO headings: return an empty list for them. Level 1 = كتاب, part titles and front-matter titles (مقدمة, تقديم, فهرس المحتويات); level 2 = باب; level 3 = فصل, مسألة or other minor headings. Only standalone titled lines count. Never invent headings and ignore running page headers: the book title or author name printed at the top or bottom of the page (often in a decorative frame beside the page number) is NOT a heading, even if it starts with كتاب. Use an empty list if there are none.
+- "headings": chapter/section headings that appear on this page, in order, each as {"text": exact heading text, "level": 1, 2 or 3}. Cover, title, copyright and dedication pages have NO headings: return an empty list for them. Level 1 = كتاب, part titles and front-matter titles (مقدمة, تقديم, فهرس المحتويات); level 2 = باب; level 3 = فصل, مسألة or other minor headings. A title printed in the body of the page counts as a heading, whether it stands on its own line or runs inline with the text. Never invent headings. A title printed in the top or bottom margin of the page, beside the page number (often in a decorative frame, switching sides between right and left pages), is a running header and is NOT a heading. This covers the book title, the author name AND the current chapter or section title (for example مقدمة or الفصل الأول repeated at the top of several pages), even if it starts with كتاب or فصل. Use an empty list if there are none.
 - "printed_page": the page number printed in the header or footer margin, exactly as printed, or null if none is visible. Ignore footnote numbers, bracketed series numbers and ISBN/catalog numbers.
 Output JSON only."""
 
@@ -383,6 +383,39 @@ def ensure_category_column(db):
         db.execute("ALTER TABLE books ADD COLUMN category TEXT")
 
 
+def drop_running_headers(db, bid):
+    """Safety net, no API calls: removes AI-read headings that are really the title printed in the page margin.
+    A heading is removed when (1) the same heading text was already listed earlier in the book, and (2) on its own
+    page that text appears in the first two lines of the page text (the margin line) and only once on
+    the page (a real heading shows up a second time in the body). This does not depend on the order of headings, on their levels, or on how far apart the repeats are.
+    Second check, for pages whose margin line was not transcribed: a heading equal to the one still active at its
+    level or above (no different heading of that level or higher in between) is a repeat too.
+    The first occurrence is always kept. -> number of headings removed."""
+    pages = {}
+    for pg, txt in db.execute("SELECT pdf_page, text_raw FROM pages WHERE book_id=?", (bid,)):
+        lines = [l for l in (txt or "").split("\n") if l.strip()]
+        pages[pg] = (normalize(" ".join(lines[:2])), normalize(" ".join(lines)))
+    seen, active, drop = set(), [None, None, None], []
+    for sid, pg, lvl, txt in db.execute("SELECT id, pdf_page, level, heading_text FROM sections WHERE book_id=? "
+                                        "AND source='gemini' ORDER BY pdf_page, seq", (bid,)).fetchall():
+        key = normalize(txt or "")
+        if not key:
+            continue
+        top, full = pages.get(pg, ("", ""))
+        is_repeat = key in seen and key in top and full.count(key) < 2
+        if is_repeat or key in active:
+            drop.append(sid)
+            continue
+        seen.add(key)
+        lvl = min(max(int(lvl or 3), 1), 3)
+        active[lvl - 1] = key
+        for j in range(lvl, 3):
+            active[j] = None
+    for sid in drop:
+        db.execute("DELETE FROM sections WHERE id=?", (sid,))
+    return len(drop)
+
+
 def ensure_toc_columns(db):
     """Shared index/TOC volumes: books.toc_book_id (the index volume a content volume takes its TOC from) and
     toc_entries.vol (the volume an index entry belongs to). Added once to older databases; safe to repeat."""
@@ -407,6 +440,10 @@ CREATE TRIGGER IF NOT EXISTS {name}_au AFTER UPDATE OF text_norm ON pages BEGIN
 """
 
 
+# Bookmarks a scanner named after its page images (e.g. 2L_001_doc2004053008..., IMG_0012.jpg): not real headings.
+SCAN_NAME_RE = re.compile(r"^\s*\d*[A-Za-z]?_\d+_|doc\d{6,}|^\s*(img|scan)[_-]?\d+|\.(jpe?g|png|tiff?)\s*$", re.I)
+
+
 def open_db(path):
     db = sqlite3.connect(path)
     db.execute("PRAGMA foreign_keys=ON")
@@ -427,6 +464,47 @@ def open_db(path):
         db.execute("INSERT OR IGNORE INTO meta(key,value) VALUES('normalizer',?)", (NORMALIZER_ID,))
     db.commit()
     return db, warnings
+
+
+def list_db_books(path):
+    """[(id, title, author, volume, kind, pages)] for every book stored in the database."""
+    db, _ = open_db(path)
+    try:
+        return db.execute("SELECT b.id, b.title, b.author, b.volume, b.kind, "
+                          "(SELECT COUNT(*) FROM pages p WHERE p.book_id=b.id) "
+                          "FROM books b ORDER BY b.id").fetchall()
+    finally:
+        db.close()
+
+
+def delete_books_from_db(path, ids):
+    """Erases the given books and everything stored for them (pages and text, headings, contents entries, word
+    boxes, embeddings and search vectors). Cannot be undone. -> number of books removed."""
+    db, _ = open_vec_db(path) if VEC_OK else open_db(path)
+    try:
+        if not VEC_OK:
+            for bid in ids:
+                if db.execute("SELECT 1 FROM page_embeddings WHERE book_id=? LIMIT 1", (bid,)).fetchone():
+                    raise sqlite3.OperationalError("sqlite-vec is required to erase the search vectors "
+                                                   "(pip install sqlite-vec); nothing was deleted")
+        for bid in ids:
+            pids = [(r[0],) for r in db.execute("SELECT id FROM pages WHERE book_id=?", (bid,))]
+            if pids and VEC_OK:
+                for t in ("vec_pages", "vec_pages_bin"):
+                    try:
+                        db.executemany(f"DELETE FROM {t} WHERE rowid=?", pids)
+                    except sqlite3.OperationalError:
+                        pass                               # table not created yet
+            for t in ("page_embeddings", "sections", "toc_entries", "word_boxes", "ocr_log", "pages"):
+                db.execute(f"DELETE FROM {t} WHERE book_id=?", (bid,))
+            db.execute("DELETE FROM meta WHERE key LIKE ? OR key IN (?,?)",
+                       (f"toc:{bid}:%", f"volmap:{bid}", f"tocpair:{bid}"))
+            db.execute("UPDATE books SET toc_book_id=NULL WHERE toc_book_id=?", (bid,))
+            db.execute("DELETE FROM books WHERE id=?", (bid,))
+        db.commit()
+        return len(ids)
+    finally:
+        db.close()
 
 
 def clean_book_title_headings(path):
@@ -458,6 +536,29 @@ def clean_book_title_headings(path):
             db.execute("UPDATE pages SET h1=?,h2=?,h3=? WHERE book_id=? AND pdf_page=?", (*state, bid, pg))
     db.commit()
     return removed
+
+
+def purge_book(db, bid):
+    """Erases everything stored for one book (pages, headings, contents matches, word boxes, search vectors)
+    so it is processed exactly like a new book. The book's own row is kept."""
+    ids = [r[0] for r in db.execute("SELECT id FROM pages WHERE book_id=?", (bid,))]
+    if ids and VEC_OK:
+        try:
+            db.enable_load_extension(True)
+            sqlite_vec.load(db)
+            db.enable_load_extension(False)
+            for t in ("vec_pages", "vec_pages_bin"):
+                try:
+                    db.executemany(f"DELETE FROM {t} WHERE rowid=?", [(i,) for i in ids])
+                except sqlite3.OperationalError:
+                    pass                                   # table not created yet
+        except Exception:
+            pass
+    for t in ("page_embeddings", "sections", "toc_entries", "word_boxes", "pages"):
+        db.execute(f"DELETE FROM {t} WHERE book_id=?", (bid,))
+    db.execute("DELETE FROM meta WHERE key LIKE ?", (f"toc:{bid}:%",))
+    db.execute("UPDATE books SET has_outline=0 WHERE id=?", (bid,))
+    db.commit()
 
 
 def renormalize_db(path):
@@ -783,6 +884,9 @@ class Worker(threading.Thread):
                 "ocr_model,prompt_version,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (it["title"], it["author"], it["volume"], kind, it.get("category") or "", os.path.basename(path), path,
                  fhash, n, c["model"], pver, now(), now())).lastrowid
+        if it.get("restart"):
+            purge_book(db, bid)
+            self.log(f"'{it['title']}': start over - everything stored for this book was erased")
         self.book_id = bid
         self.link_toc_source(bid, it, kind)
         pair = norm_pair(it.get("pair"))
@@ -803,13 +907,14 @@ class Worker(threading.Thread):
         if toc and not has_outline:
             k = 0
             for lvl, title, pg in toc:
-                if 1 <= pg <= n and title.strip():
+                if 1 <= pg <= n and title.strip() and not SCAN_NAME_RE.search(title.strip()):
                     db.execute("INSERT INTO sections(book_id,pdf_page,seq,level,heading_text,heading_norm,source)"
                                " VALUES(?,?,?,?,?,?,'pdf_outline')",
                                (bid, pg, k, min(max(lvl, 1), 3), title.strip(), normalize(title)))
                     k += 1
-            db.execute("UPDATE books SET has_outline=1 WHERE id=?", (bid,))
-            self.log(f"PDF outline found: {k} entries stored")
+            if k:
+                db.execute("UPDATE books SET has_outline=1 WHERE id=?", (bid,))
+            self.log(f"PDF outline found: {k} entries stored (scanner file-name bookmarks skipped)")
         db.commit()
 
         first = max(1, c["start"] or 1)
@@ -1005,6 +1110,9 @@ class Worker(threading.Thread):
                 # are (re)resolved for every content volume that points to it, whichever was processed first.
                 self.resolve_linked(bid)
             else:
+                n_rh = drop_running_headers(self.db, bid)
+                if n_rh:
+                    self.log(f"Removed {n_rh} repeated running-header headings")
                 self.resolve_toc(bid)
                 self.assign_context(bid)
             self.db.commit()
@@ -1984,6 +2092,8 @@ class App:
         ttk.Button(f, text="Re-normalize DB", command=self.renormalize).grid(row=0, column=9, **pad)
         ttk.Button(f, text="Slim DB", command=self.slim).grid(row=0, column=10, **pad)
         ttk.Button(f, text="Relink PDFs", command=self.relink_pdfs).grid(row=0, column=11, **pad)
+        ttk.Button(f, text="Manage books in DB...", command=self.manage_books).grid(
+            row=1, column=9, columnspan=3, sticky="e", **pad)
         opts = (("DPI", self.v_dpi), ("Delay (s)", self.v_delay), ("Retries", self.v_retries),
                 ("Thinking", self.v_think), ("Workers", self.v_workers), ("Image (png/jpeg)", self.v_imgfmt),
                 ("Max out tokens", self.v_maxtok), ("From page", self.v_start), ("To page", self.v_end),
@@ -2055,19 +2165,23 @@ class App:
         self.btn_start.pack(side="left", **pad)
         self.btn_sel = ttk.Button(f, text="Process selected only", command=lambda: self.start(True), state="disabled")
         self.btn_sel.pack(side="left", **pad)
+        self.v_restart = tk.BooleanVar(value=False)
+        self.chk_restart = ttk.Checkbutton(f, text="Start over (re-read from scratch)", variable=self.v_restart,
+                                           state="disabled")
+        self.chk_restart.pack(side="left", **pad)
         self.btn_split = ttk.Button(f, text="Retry refused pages (split)", command=self.start_split, state="disabled")
         self.btn_split.pack(side="left", **pad)
         self.tree.bind("<<TreeviewSelect>>", lambda e: self.update_sel_btn())
         self.btn_stop = ttk.Button(f, text="Stop", command=self.stop, state="disabled")
         self.btn_stop.pack(side="left", **pad)
-        self.bar = ttk.Progressbar(f, mode="determinate")
-        self.bar.pack(side="left", fill="x", expand=True, **pad)
-        self.lbl = ttk.Label(f, text="Idle", width=48, anchor="w")
-        self.lbl.pack(side="left", **pad)
         self.v_showprompt = tk.BooleanVar(value=False)
         ttk.Button(f, text="Pop out log", command=self.pop_log).pack(side="right", **pad)
         ttk.Checkbutton(f, text="Show prompt", variable=self.v_showprompt,
                         command=self.toggle_prompt).pack(side="right", **pad)
+        self.bar = ttk.Progressbar(f, mode="determinate")
+        self.bar.pack(side="left", fill="x", expand=True, **pad)
+        self.lbl = ttk.Label(f, text="Idle", width=30, anchor="w")
+        self.lbl.pack(side="left", **pad)
 
         f = ttk.LabelFrame(r, text="Log")
         f.pack(fill="both", expand=True, **pad)
@@ -2362,6 +2476,9 @@ class App:
         on = bool(self.tree.selection()) and not getattr(self, "_busy", False)
         self.btn_sel.config(state="normal" if on else "disabled")
         self.btn_split.config(state="normal" if on else "disabled")
+        self.chk_restart.config(state="normal" if on else "disabled")
+        if not on and not getattr(self, "_busy", False):
+            self.v_restart.set(False)
 
     def set_busy(self, busy):
         self._busy = busy
@@ -2579,6 +2696,74 @@ class App:
         if p:
             self.v_db.set(p)
 
+    def manage_books(self):
+        """Pop-up listing every book stored in the database, to delete the ones you pick (with everything linked)."""
+        path = self.v_db.get().strip()
+        if not os.path.isfile(path):
+            messagebox.showerror("Database", "SQLite file not found.")
+            return
+        if self.worker is not None and self.worker.is_alive():
+            messagebox.showerror("Busy", "Stop the running job first.")
+            return
+        if getattr(self, "books_win", None) is not None and self.books_win.winfo_exists():
+            self.books_win.lift()
+            return
+        w = self.books_win = tk.Toplevel(self.root)
+        w.title("Books in the database")
+        w.geometry("900x520")
+        cols = ("id", "title", "author", "volume", "kind", "pages")
+        tv = ttk.Treeview(w, columns=cols, show="headings", selectmode="extended")
+        for c_, text, wd in (("id", "ID", 50), ("title", "Title", 320), ("author", "Author", 200),
+                             ("volume", "Volume", 70), ("kind", "Kind", 70), ("pages", "Pages", 70)):
+            tv.heading(c_, text=text)
+            tv.column(c_, width=wd, anchor="w")
+        sb = ttk.Scrollbar(w, orient="vertical", command=tv.yview)
+        tv.configure(yscrollcommand=sb.set)
+        bar = ttk.Frame(w)
+        bar.pack(side="bottom", fill="x")
+        sb.pack(side="right", fill="y")
+        tv.pack(side="left", fill="both", expand=True)
+        info = ttk.Label(bar, text="")
+        info.pack(side="left", padx=8, pady=6)
+
+        def refresh():
+            tv.delete(*tv.get_children())
+            try:
+                rows = list_db_books(path)
+            except Exception as e:
+                messagebox.showerror("Database", str(e), parent=w)
+                return
+            for r_ in rows:
+                tv.insert("", "end", iid=str(r_[0]), values=tuple("" if v is None else v for v in r_))
+            info.config(text=f"{len(rows)} book(s)")
+
+        def delete_sel():
+            sel = [int(i) for i in tv.selection()]
+            if not sel:
+                messagebox.showinfo("Delete", "Select at least one book.", parent=w)
+                return
+            if self.worker is not None and self.worker.is_alive():
+                messagebox.showerror("Busy", "Stop the running job first.", parent=w)
+                return
+            names = "\n".join("- " + str(tv.set(str(i), "title")) for i in sel)
+            if not messagebox.askyesno("Delete from database",
+                                       "These books will be DELETED with everything stored for them (text, headings, "
+                                       "contents matches, word boxes, embeddings). This cannot be undone. Make sure "
+                                       "you have a backup copy of the database.\n\n" + names + "\n\nContinue?",
+                                       icon="warning", parent=w):
+                return
+            try:
+                n = delete_books_from_db(path, sel)
+                self.q.put(("log", "INFO", f"Deleted {n} book(s) from {path}"))
+            except Exception as e:
+                messagebox.showerror("Delete failed", str(e), parent=w)
+            refresh()
+
+        ttk.Button(bar, text="Close", command=w.destroy).pack(side="right", padx=8, pady=6)
+        ttk.Button(bar, text="Delete selected", command=delete_sel).pack(side="right", padx=8, pady=6)
+        ttk.Button(bar, text="Refresh", command=refresh).pack(side="right", padx=8, pady=6)
+        refresh()
+
     def browse_tess(self):
         p = filedialog.askopenfilename(filetypes=[("tesseract", "tesseract.exe tesseract"), ("All", "*.*")])
         if p:
@@ -2726,6 +2911,17 @@ class App:
         if not files:
             messagebox.showerror("No files", "Select at least one queued PDF." if selected_only else "Add at least one PDF.")
             return
+        restart = selected_only and self.v_restart.get()
+        if restart:
+            names = "\n".join("- " + f_["title"] for f_ in files)
+            if not messagebox.askyesno("Start over",
+                                       "Everything stored for these books (text, headings, contents matches, "
+                                       "word boxes and search data) will be ERASED and re-read from scratch "
+                                       "with AI calls:\n\n" + names + "\n\nContinue?", icon="warning"):
+                return
+            for f_ in files:
+                f_["restart"] = True
+        self.v_restart.set(False)
         for f_ in files:
             try:
                 parse_range(f_["toc"])
