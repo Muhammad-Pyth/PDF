@@ -323,7 +323,7 @@ CREATE TABLE IF NOT EXISTS books(
   title TEXT, author TEXT, volume TEXT,
   file_name TEXT, file_path TEXT, file_hash TEXT UNIQUE,
   total_pages INTEGER, has_outline INTEGER DEFAULT 0, page_offset INTEGER,
-  kind TEXT DEFAULT 'book',
+  kind TEXT DEFAULT 'book', category TEXT,
   ocr_model TEXT, prompt_version TEXT, created_at TEXT, updated_at TEXT);
 CREATE TABLE IF NOT EXISTS pages(
   id INTEGER PRIMARY KEY,
@@ -376,6 +376,13 @@ def ensure_kind_column(db):
     db.execute("UPDATE books SET kind='book' WHERE kind IS NULL OR kind NOT IN ('book','article','index')")
 
 
+def ensure_category_column(db):
+    """Older databases have no books.category (the subject, e.g. الفقه): add it once. Safe to call repeatedly."""
+    cols = [r[1] for r in db.execute("PRAGMA table_info(books)")]
+    if "category" not in cols:
+        db.execute("ALTER TABLE books ADD COLUMN category TEXT")
+
+
 def ensure_toc_columns(db):
     """Shared index/TOC volumes: books.toc_book_id (the index volume a content volume takes its TOC from) and
     toc_entries.vol (the volume an index entry belongs to). Added once to older databases; safe to repeat."""
@@ -406,6 +413,7 @@ def open_db(path):
     db.execute("PRAGMA journal_mode=WAL")
     db.executescript(SCHEMA_SQL)
     ensure_kind_column(db)
+    ensure_category_column(db)
     ensure_toc_columns(db)
     owb.ensure_schema(db)
     warnings = []
@@ -485,10 +493,10 @@ def ensure_book(db, it, path, n):
         db.execute("UPDATE books SET file_path=?, total_pages=? WHERE id=?", (path, n, row[0]))
         return row[0]
     return db.execute(
-        "INSERT INTO books(title,author,volume,kind,file_name,file_path,file_hash,total_pages,created_at,updated_at)"
-        " VALUES(?,?,?,?,?,?,?,?,?,?)",
-        (it["title"], it["author"], it["volume"], norm_kind(it.get("kind")), os.path.basename(path), path, fhash, n,
-         now(), now())).lastrowid
+        "INSERT INTO books(title,author,volume,kind,category,file_name,file_path,file_hash,total_pages,created_at,updated_at)"
+        " VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+        (it["title"], it["author"], it["volume"], norm_kind(it.get("kind")), it.get("category") or "",
+         os.path.basename(path), path, fhash, n, now(), now())).lastrowid
 
 
 # ----------------------------------------------------------------------------
@@ -708,7 +716,7 @@ class Worker(threading.Thread):
             for it in self.files:
                 if self.stop.is_set():
                     break
-                self.process_book(it)
+                self.process_item(it)
         except FatalError as e:
             self.log(f"Fatal: {e}", "ERROR")
         except QuotaExhausted as e:
@@ -724,6 +732,9 @@ class Worker(threading.Thread):
                 except sqlite3.Error:
                     pass
             self.q.put(("done", "gemini"))
+
+    def process_item(self, it):
+        self.process_book(it)
 
     def limit_reached(self):
         cap = self.cfg["cap"]
@@ -762,15 +773,15 @@ class Worker(threading.Thread):
         row = db.execute("SELECT id FROM books WHERE file_hash=?", (fhash,)).fetchone()
         if row:
             bid = row[0]
-            db.execute("UPDATE books SET title=?,author=?,volume=?,kind=?,file_path=?,total_pages=?,"
+            db.execute("UPDATE books SET title=?,author=?,volume=?,kind=?,category=?,file_path=?,total_pages=?,"
                        "ocr_model=?,prompt_version=?,updated_at=? WHERE id=?",
-                       (it["title"], it["author"], it["volume"], kind, path, n,
+                       (it["title"], it["author"], it["volume"], kind, it.get("category") or "", path, n,
                         c["model"], pver, now(), bid))
         else:
             bid = db.execute(
-                "INSERT INTO books(title,author,volume,kind,file_name,file_path,file_hash,total_pages,"
-                "ocr_model,prompt_version,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
-                (it["title"], it["author"], it["volume"], kind, os.path.basename(path), path,
+                "INSERT INTO books(title,author,volume,kind,category,file_name,file_path,file_hash,total_pages,"
+                "ocr_model,prompt_version,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (it["title"], it["author"], it["volume"], kind, it.get("category") or "", os.path.basename(path), path,
                  fhash, n, c["model"], pver, now(), now())).lastrowid
         self.book_id = bid
         self.link_toc_source(bid, it, kind)
@@ -841,8 +852,14 @@ class Worker(threading.Thread):
         except Exception:
             return None
 
-    def render_page(self, doc, pno):
-        pix = doc[pno - 1].get_pixmap(dpi=self.cfg["dpi"], colorspace=fitz.csGRAY)
+    def render_page(self, doc, pno, band=None):
+        """band=(top, bottom) as fractions of the page height renders just that horizontal slice."""
+        page = doc[pno - 1]
+        clip = None
+        if band:
+            r = page.rect
+            clip = fitz.Rect(r.x0, r.y0 + r.height * band[0], r.x1, r.y0 + r.height * band[1])
+        pix = page.get_pixmap(dpi=self.cfg["dpi"], colorspace=fitz.csGRAY, clip=clip)
         if str(self.cfg.get("img_fmt") or "png").lower().startswith("jp"):
             try:
                 self.mime = "image/jpeg"
@@ -1141,6 +1158,148 @@ class Worker(threading.Thread):
             db.execute("UPDATE pages SET h1=?,h2=?,h3=? WHERE book_id=? AND pdf_page=?",
                        (state[0], state[1], state[2], bid, pg))
         self.log(f"Heading context built from '{src}' headings")
+
+
+# ----------------------------------------------------------------------------
+# On-demand pass: pages Gemini refused with finishReason=RECITATION, read again in slices
+# ----------------------------------------------------------------------------
+_INK = bytes(1 if b < 140 else 0 for b in range(256))        # dark pixel -> 1, for fast ink counts per pixel row
+
+SLICE_NOTE = ("\n\nNOTE: this image is only a horizontal slice of a page, cut between two lines. Transcribe exactly "
+              "what is visible in this slice and nothing else; do not complete, continue or guess text that is not "
+              "shown. Set printed_page to null unless a page number is actually visible in this slice.")
+
+
+class SplitWorker(Worker):
+    """Not part of the regular pass. For the selected books it takes the pages whose last attempt failed with
+    RECITATION, cuts each page image at a blank gap between lines into two slices (a slice that is refused again
+    is cut in two again, down to eighths of the page), reads the slices and joins the results in order. A page is saved only when every slice was
+    read completely; otherwise its row is left exactly as it was."""
+    MAX_DEPTH = 3                      # 1 = halves, 2 = quarters, 3 = eighths
+
+    def process_item(self, it):
+        c, db = self.cfg, self.db
+        path = it["path"]
+        title = it["title"]
+        kind = norm_kind(it.get("kind"))
+        if kind == "index":
+            self.log(f"'{title}' is an index volume - this pass handles body pages only; skipped", "WARN")
+            return
+        row = db.execute("SELECT id FROM books WHERE file_hash=?", (sha256_file(path),)).fetchone() \
+            or db.execute("SELECT id FROM books WHERE file_path=?", (path,)).fetchone()
+        if not row:
+            self.log(f"'{title}' is not in the database yet - nothing to retry", "WARN")
+            return
+        bid = row[0]
+        self.book_id = bid
+        doc = fitz.open(path)
+        n = doc.page_count
+        rng = parse_range(it.get("toc"))
+        skip = set(range(max(1, rng[0]), min(n, rng[1]) + 1)) if rng else set()        # table-of-contents pages
+        pages = [r[0] for r in db.execute(
+            "SELECT pdf_page FROM pages WHERE book_id=? AND status='error' AND finish_reason='RECITATION' "
+            "ORDER BY pdf_page", (bid,)) if 1 <= r[0] <= n and r[0] not in skip]
+        if not pages:
+            self.log(f"'{title}': no pages that failed with RECITATION")
+            return
+        self.log(f"'{title}': {len(pages)} page(s) failed with RECITATION - reading them in slices")
+        fixed = 0
+        try:
+            for k, pno in enumerate(pages, 1):
+                if self.stop.is_set():
+                    break
+                self.limit_reached()
+                if self.stop.is_set():
+                    break
+                label = self.page_label(doc[pno - 1])
+                try:
+                    parts = self.read_part(doc, pno, 0.0, 1.0, 0, True)
+                    res = self.merge_parts(parts)
+                except PageError as e:           # the row is left untouched, so this page can be tried again
+                    self.log(f"Page {pno}/{n} could not be read in slices: {e} - its row is unchanged", "ERROR", page=pno)
+                    self.q.put(("progress", k, len(pages), f"{title} - page {pno} (still refused)"))
+                    continue
+                except InterruptedError:
+                    break
+                self.commit_page(bid, pno, n, label, res)
+                self.db.execute("INSERT OR REPLACE INTO meta(key,value) VALUES(?,?)",
+                                (f"parts:{bid}:{pno}", f"{len(parts)} slices, {now()}"))
+                self.db.commit()
+                self.log(f"Page {pno}/{n} recovered: read in {len(parts)} slices (check it against the scan)", page=pno)
+                fixed += 1
+                self.q.put(("progress", k, len(pages), f"{title} - page {pno} (recovered)"))
+        finally:
+            doc.close()
+            self.log(f"'{title}': {fixed} of {len(pages)} page(s) recovered")
+            if fixed:
+                self.postprocess(bid)
+
+    def read_part(self, doc, pno, y0, y1, depth, force_split=False):
+        """-> list of parsed results (top to bottom) covering the band y0..y1 of the page."""
+        if not force_split:
+            img = self.render_page(doc, pno, (y0, y1))
+            self.requests += 1
+            try:
+                data = call_gemini(self.cfg, img, self.stop, self.log, self.cfg["prompt"] + SLICE_NOTE)
+                res = parse_response(data)
+                if self.stop.wait(self.cfg["delay"]):
+                    raise InterruptedError()
+                return [res]
+            except PageError as e:
+                if e.finish != "RECITATION" or depth >= self.MAX_DEPTH:
+                    raise
+                self.log(f"Page {pno}: slice {y0:.2f}-{y1:.2f} refused again - cutting it in two", "WARN", page=pno)
+        cut = self.find_cut(doc, pno, y0, y1)
+        return (self.read_part(doc, pno, y0, cut, depth + 1) + self.read_part(doc, pno, cut, y1, depth + 1))
+
+    def find_cut(self, doc, pno, y0, y1):
+        """Where to cut the band y0..y1 (a fraction of the page height): the middle of the widest blank gap in its
+        central 40% (a gap between lines, so no line is cut through), or the least inked pixel row if there is none."""
+        page = doc[pno - 1]
+        r = page.rect
+        clip = fitz.Rect(r.x0, r.y0 + r.height * y0, r.x1, r.y0 + r.height * y1)
+        pix = page.get_pixmap(dpi=100, colorspace=fitz.csGRAY, clip=clip)
+        w, h, st, s = pix.width, pix.height, pix.stride, pix.samples
+        a, b = int(w * 0.05), int(w * 0.95)                      # ignore scanner edge shadows
+        ink = [sum(s[i * st + a:i * st + b].translate(_INK)) for i in range(h)]
+        lo, hi = int(h * 0.30), int(h * 0.70)
+        limit = max(3, int((b - a) * 0.01))
+        best, run_start = None, None                              # best = (length, -distance to centre, start, end)
+        for i in range(lo, hi + 2):
+            blank = i <= hi and ink[i] <= limit
+            if blank and run_start is None:
+                run_start = i
+            elif not blank and run_start is not None:
+                run = (i - run_start, -abs((run_start + i) / 2 - h / 2), run_start, i - 1)
+                if best is None or run[:2] > best[:2]:
+                    best = run
+                run_start = None
+        if best:
+            row = (best[2] + best[3]) // 2
+        else:
+            row = min(range(lo, hi + 1), key=lambda i: (sum(ink[max(i - 1, 0):i + 2]), abs(i - h / 2)))
+            self.log(f"Page {pno}: no clear gap between lines near the middle - cutting at the least inked row", "WARN", page=pno)
+        return y0 + (y1 - y0) * row / h
+
+    @staticmethod
+    def merge_parts(parts):
+        """One page result from the slice results. Raises PageError when any slice did not end normally or
+        nothing was read at all, so an incomplete page is never saved as done."""
+        for p in parts:
+            if p.get("finish") != "STOP":
+                raise PageError(f"a slice ended with finishReason={p.get('finish')}", p.get("finish"))
+        text = "\n".join(p["text"].strip("\n") for p in parts if p["text"].strip())
+        if not text.strip():
+            raise PageError("no text was read from any slice")
+        def total(k):
+            return sum(p.get(k) or 0 for p in parts)
+        return {"text": text,
+                "headings": [h for p in parts for h in p["headings"]],
+                "entries": [],
+                "printed": next((p["printed"] for p in parts if p["printed"]), None),
+                "finish": "STOP",
+                "tin": total("tin"), "tout": total("tout"), "tthink": total("tthink"),
+                "raw": ""}
 
 
 # ----------------------------------------------------------------------------
@@ -1645,7 +1804,17 @@ class EmbedWorker(threading.Thread):
             self.q.put(("done", "embed"))
 
 
-QUEUE_COLS = ("title", "author", "volume", "toc", "kind", "tocsrc", "volmap", "pair")   # Treeview value order
+QUEUE_COLS = ("title", "author", "volume", "toc", "kind", "tocsrc", "volmap", "pair", "category")   # Treeview value order
+
+# Subjects offered in the Category box in Edit metadata (the same names as the library's Category curtain;
+# you can still type any other one).
+CATEGORIES = ("أصول الفقه", "البلاغة", "التاريخ", "التجويد والقراءات", "التخريج والأطراف",
+              "التراجم والطبقات", "التفسير", "الجوامع", "الرقائق والآداب والأذكار",
+              "السياسة الشرعية والقضاء", "السيرة النبوية", "شروح الحديث", "الطب", "العقيدة",
+              "العلل والسؤلات الحديثية", "علوم أخرى", "علوم الحديث", "علوم الفقه والقواعد الفقهية",
+              "علوم القرآن وأصول التفسير", "الغريب والمعاجم", "الفتاوى", "الفرق والردود", "الفقه الحنبلي",
+              "الفقه الحنفي", "الفقه الشافعي", "الفقه العام", "الفقه المالكي", "فهارس الكتب والأدلة",
+              "كتب السنة", "كتب عامة", "مسائل فقهية", "المنطق")
 
 
 class App:
@@ -1788,11 +1957,14 @@ class App:
         self.tree.heading("#0", text="File", anchor="w")
         heads = {"toc": "TOC pages", "tocsrc": "TOC from", "volmap": "Vol map", "pair": "Pair order"}
         for col, w in (("title", 200), ("author", 120), ("volume", 55), ("toc", 75), ("kind", 60),
-                       ("tocsrc", 110), ("volmap", 90), ("pair", 70)):
+                       ("tocsrc", 110), ("volmap", 90), ("pair", 70), ("category", 100)):
             self.tree.heading(col, text=heads.get(col, col.capitalize()), anchor="w")
             self.tree.column(col, width=w)
         self.tree.column("#0", width=210)
         self.tree.pack(side="left", fill="both", expand=True, **pad)
+        qsb = ttk.Scrollbar(f, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=qsb.set)
+        qsb.pack(side="left", fill="y", pady=pad.get("pady", 0))
         b = ttk.Frame(f)
         b.pack(side="right", fill="y")
         ttk.Button(b, text="Add PDFs...", command=self.add_files).pack(fill="x", **pad)
@@ -1881,6 +2053,11 @@ class App:
         self.run_row = f
         self.btn_start = ttk.Button(f, text="Start / Resume", command=self.start)
         self.btn_start.pack(side="left", **pad)
+        self.btn_sel = ttk.Button(f, text="Process selected only", command=lambda: self.start(True), state="disabled")
+        self.btn_sel.pack(side="left", **pad)
+        self.btn_split = ttk.Button(f, text="Retry refused pages (split)", command=self.start_split, state="disabled")
+        self.btn_split.pack(side="left", **pad)
+        self.tree.bind("<<TreeviewSelect>>", lambda e: self.update_sel_btn())
         self.btn_stop = ttk.Button(f, text="Stop", command=self.stop, state="disabled")
         self.btn_stop.pack(side="left", **pad)
         self.bar = ttk.Progressbar(f, mode="determinate")
@@ -2025,13 +2202,14 @@ class App:
         key = os.path.normcase(os.path.normpath(p))
         return any(os.path.normcase(os.path.normpath(i)) == key for i in self.tree.get_children())
 
-    def insert_pdf(self, p, title=None, author="", volume="", toc="", kind="book", tocsrc="", volmap="", pair="auto"):
+    def insert_pdf(self, p, title=None, author="", volume="", toc="", kind="book", tocsrc="", volmap="", pair="auto",
+                   category=""):
         """Adds one PDF to the queue unless it is already there. -> True if added."""
         if self.has_path(p):
             return False
         self.tree.insert("", "end", iid=p, text=os.path.basename(p),
                          values=(title if title is not None else os.path.splitext(os.path.basename(p))[0],
-                                 author, volume, toc, norm_kind(kind), tocsrc, volmap, norm_pair(pair)))
+                                 author, volume, toc, norm_kind(kind), tocsrc, volmap, norm_pair(pair), category))
         return True
 
     def restore_files(self, saved):
@@ -2045,7 +2223,7 @@ class App:
                 continue
             self.insert_pdf(os.path.normpath(p), it.get("title", ""), it.get("author", ""), it.get("volume", ""),
                             it.get("toc", ""), it.get("kind"), os.path.basename(str(it.get("toc_src") or "")),
-                            it.get("volmap", ""), it.get("pair"))
+                            it.get("volmap", ""), it.get("pair"), it.get("category", ""))
         if missing:
             self.ui_log("WARN", f"{missing} remembered PDF(s) no longer exist and were dropped from the list.")
 
@@ -2176,10 +2354,18 @@ class App:
             out.append({"path": iid, "title": v[0] or os.path.basename(iid), "author": v[1], "volume": v[2],
                         "toc": v[3], "kind": norm_kind(v[4]),
                         "toc_src": self.resolve_src(v[5], iid) or v[5],    # path of the index volume (or the typed name)
-                        "volmap": v[6], "pair": norm_pair(v[7])})
+                        "volmap": v[6], "pair": norm_pair(v[7]), "category": v[8]})
         return out
 
+    def update_sel_btn(self):
+        """'Process selected only' is available while idle and at least one queue row is highlighted."""
+        on = bool(self.tree.selection()) and not getattr(self, "_busy", False)
+        self.btn_sel.config(state="normal" if on else "disabled")
+        self.btn_split.config(state="normal" if on else "disabled")
+
     def set_busy(self, busy):
+        self._busy = busy
+        self.update_sel_btn()
         self.btn_start.config(state="disabled" if busy else "normal")
         self.btn_tess.config(state="disabled" if busy else "normal")
         self.btn_embed.config(state="disabled" if busy else "normal")
@@ -2227,12 +2413,12 @@ class App:
 
     def edit_meta(self):
         for iid in self.tree.selection():
-            t, a, v, tc, kind, src, vmap, pair = self.row_values(iid)[:8]
+            t, a, v, tc, kind, src, vmap, pair, cat = self.row_values(iid)[:9]
             kind = norm_kind(kind)
-            t = simpledialog.askstring("Title", "Book title:", initialvalue=t, parent=self.root)
-            if t is None:
+            got = self.ask_title_author(t, a, cat)
+            if got is None:
                 continue
-            a = simpledialog.askstring("Author", "Author:", initialvalue=a, parent=self.root) or ""
+            t, a, cat = got
             v = simpledialog.askstring("Volume", "Volume number (optional; needed when this volume takes its "
                                        "TOC from a shared index volume):", initialvalue=v, parent=self.root) or ""
             kind = self.ask_kind(kind)
@@ -2251,8 +2437,44 @@ class App:
                                             "(blank = none):", initialvalue=tc, parent=self.root) or ""
                 src = self.ask_toc_source(src, iid)
                 vmap, pair = "", "auto"
-            self.tree.item(iid, values=(t, a, v, tc, kind, src, vmap, norm_pair(pair)))
+            self.tree.item(iid, values=(t, a, v, tc, kind, src, vmap, norm_pair(pair), cat))
         self.save_files()
+
+    def ask_title_author(self, title, author, category):
+        """One wide modal for title, author and category (the old one-line prompts cut long entries off).
+        -> (title, author, category), or None on Cancel."""
+        dlg = tk.Toplevel(self.root)
+        dlg.title("Book details")
+        dlg.transient(self.root)
+        dlg.resizable(True, False)
+        dlg.columnconfigure(1, weight=1)
+        vt, va, vc = tk.StringVar(value=title), tk.StringVar(value=author), tk.StringVar(value=category)
+        used = sorted({self.row_values(i)[8] for i in self.tree.get_children()} - {""})
+        cats = list(dict.fromkeys(list(CATEGORIES) + used))
+        ents = []
+        for r_, (lab, var) in enumerate((("Title:", vt), ("Author:", va), ("Category:", vc))):
+            ttk.Label(dlg, text=lab).grid(row=r_, column=0, sticky="w", padx=(12, 6), pady=6)
+            if var is vc:
+                e = ttk.Combobox(dlg, textvariable=var, values=cats, width=110)
+            else:
+                e = ttk.Entry(dlg, textvariable=var, width=110)
+            e.grid(row=r_, column=1, sticky="ew", padx=(0, 12), pady=6)
+            ents.append(e)
+        out = {"v": None}
+
+        def ok():
+            out["v"] = (vt.get().strip(), va.get().strip(), vc.get().strip())
+            dlg.destroy()
+        row = ttk.Frame(dlg)
+        row.grid(row=3, column=0, columnspan=2, sticky="e", padx=12, pady=(4, 12))
+        ttk.Button(row, text="OK", command=ok).pack(side="right")
+        ttk.Button(row, text="Cancel", command=dlg.destroy).pack(side="right", padx=6)
+        dlg.bind("<Return>", lambda e: ok())
+        dlg.bind("<Escape>", lambda e: dlg.destroy())
+        ents[0].focus_set()
+        dlg.grab_set()
+        dlg.wait_window()
+        return out["v"]
 
     def ask_kind(self, current):
         """Small modal Book/Article/Index chooser (Cancel keeps the current value)."""
@@ -2491,15 +2713,19 @@ class App:
                 self.q.put(("log", "ERROR", f"Test failed: {e}"))
         threading.Thread(target=job, daemon=True).start()
 
-    def start(self):
+    def start(self, selected_only=False):
+        """Start / Resume runs the whole queue; 'Process selected only' runs just the highlighted rows."""
         cfg = self.get_cfg()
         if not cfg:
             return
         files = self.queued_files()
-        if not files:
-            messagebox.showerror("No files", "Add at least one PDF.")
-            return
         paths = {f_["path"] for f_ in files}
+        if selected_only:
+            sel = set(self.tree.selection())
+            files = [f_ for f_ in files if f_["path"] in sel]
+        if not files:
+            messagebox.showerror("No files", "Select at least one queued PDF." if selected_only else "Add at least one PDF.")
+            return
         for f_ in files:
             try:
                 parse_range(f_["toc"])
@@ -2533,6 +2759,31 @@ class App:
         self.bar["value"] = 0
         self.set_busy(True)
         self.worker = Worker(cfg, files, self.q, self.stop_evt)
+        self.worker.start()
+
+    def start_split(self):
+        """On demand, for the highlighted books: re-read pages refused with RECITATION in slices (see SplitWorker)."""
+        cfg = self.get_cfg()
+        if not cfg:
+            return
+        sel = set(self.tree.selection())
+        files = [f_ for f_ in self.queued_files() if f_["path"] in sel]
+        if not files:
+            messagebox.showerror("No files", "Select at least one queued PDF.")
+            return
+        for f_ in files:
+            try:
+                parse_range(f_["toc"])
+            except ValueError:
+                messagebox.showerror("TOC pages", f"Invalid TOC page range for {f_['title']}: use e.g. 6-12")
+                return
+        self.save_cfg(cfg)
+        self.chain_files = None
+        self.chain_embed = None
+        self.stop_evt = threading.Event()
+        self.bar["value"] = 0
+        self.set_busy(True)
+        self.worker = SplitWorker(cfg, files, self.q, self.stop_evt)
         self.worker.start()
 
     def start_tess(self, files=None, tcfg=None):
