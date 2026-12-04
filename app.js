@@ -5325,7 +5325,8 @@ var ocrStructCache = {};     // ocr id -> {toc: [...]}
 var ocrStructStale = {};     // previous cache, shown while a changed book's TOC is refetched (no flicker)
 var ocrStructLast = {};      // ocr id -> most recently fetched structure, whatever the cache generation (the scanned reader's labels/TOC marks read it)
 var ocrStructPending = {};   // ocr id -> in-flight promise
-var ocrOpenGroups = {};      // author key -> true
+var ocrOpenGroups = {};      // group key (mode|name) -> true
+var ocrGroupMode = (uiStateGet('ocr_group_mode', 'author') === 'category') ? 'category' : 'author';   // how الكتب are grouped
 var ocrOpenBooks = {};       // ocr id -> true
 var ocrFilterTerm = '';
 var ocrStatusTimer = null;
@@ -5489,13 +5490,14 @@ function applyOcrLibrary(data, sig) {
             title: String(r.title == null ? '' : r.title),
             author: r.author ? String(r.author).trim() : '',
             volume: r.volume ? String(r.volume) : '',
+            category: r.category ? String(r.category).trim() : '',
             kind: r.kind === 'article' ? 'article' : 'book',   // pipeline kinds: 'book' | 'article' (the API's 'scanned' fallback = book)
             page_count: r.page_count || 0,
             pdf_missing: !!r.pdf_missing
         });
     });
     var key = JSON.stringify(docs.map(function(d) {
-        return [d.id, d.title, d.author, d.volume, d.kind, d.page_count, d.pdf_missing];
+        return [d.id, d.title, d.author, d.category, d.volume, d.kind, d.page_count, d.pdf_missing];
     }));
     var firstLoad = !ocrLoaded;
     var changed = firstLoad || key !== ocrRowsKey || (sig !== null && sig !== ocrSig);
@@ -5705,14 +5707,14 @@ function renderOcrPanel() {
         ocrArticlesList.appendChild(frag);
     }
 
-    // الكتب: grouped by author (the OCR database has no categories), authors alphabetical, unknown author last
+    // الكتب: grouped by author or by category (toggle), groups alphabetical, ungrouped last
     ocrBooksCount.textContent = '';
     if (!bookDocs.length) {
         ocrBooksTree.appendChild(ocrEl('div', 'ocr-empty', term ? 'لا نتائج' : 'لا توجد كتب'));
     } else {
         var groups = {}, order = [];
         bookDocs.forEach(function(d) {
-            var key = d.author;
+            var key = ocrGroupKeyOf(d);
             if (!groups[key]) { groups[key] = []; order.push(key); }
             groups[key].push(d);
         });
@@ -5742,6 +5744,29 @@ function renderOcrPanel() {
     updateOcrCurrentMarks();
 }
 
+// الكتب grouping: by author or by category (the toggle in the section title). Open/closed state is kept per mode.
+function ocrGroupKeyOf(d) { return ocrGroupMode === 'category' ? (d.category || '') : (d.author || ''); }
+function ocrOpenKey(key) { return ocrGroupMode + '|' + key; }
+function setOcrGroupMode(mode) {
+    ocrGroupMode = (mode === 'category') ? 'category' : 'author';
+    uiStateSet('ocr_group_mode', ocrGroupMode);
+    updateOcrGroupToggle();
+    renderOcrPanel();
+}
+function updateOcrGroupToggle() {
+    var btns = document.querySelectorAll('#ocr-group-toggle button');
+    for (var i = 0; i < btns.length; i++) btns[i].classList.toggle('active', btns[i].dataset.mode === ocrGroupMode);
+}
+(function() {
+    var box = document.getElementById('ocr-group-toggle');
+    if (!box) return;
+    box.addEventListener('click', function(e) {
+        var b = e.target.closest ? e.target.closest('button') : null;
+        if (b && b.dataset.mode) setOcrGroupMode(b.dataset.mode);
+    });
+    updateOcrGroupToggle();
+})();
+
 function buildOcrArticleRow(d) {
     var row = ocrEl('div', 'ocr-article' + (d.pdf_missing ? ' ocr-missing' : ''));
     row.dataset.ocrId = d.id;
@@ -5759,10 +5784,10 @@ function buildOcrGroupNode(authorKey, docs, term) {
     var header = ocrEl('div', 'cat-group-header');
     var arrow = ocrEl('span', 'cat-group-arrow');
     header.appendChild(arrow);
-    header.appendChild(ocrEl('span', 'cat-group-label', authorKey || 'بدون مؤلف'));
+    header.appendChild(ocrEl('span', 'cat-group-label', authorKey || (ocrGroupMode === 'category' ? 'بدون تصنيف' : 'بدون مؤلف')));
     var children = ocrEl('div', 'cat-group-children');
 
-    var open = !!term || !!ocrOpenGroups[authorKey];     // a filter force-expands what it matches, like the categories curtain
+    var open = !!term || !!ocrOpenGroups[ocrOpenKey(authorKey)];     // a filter force-expands what it matches, like the categories curtain
     children.classList.toggle('hidden', !open);
     arrow.textContent = open ? '−' : '+';
 
@@ -5771,7 +5796,7 @@ function buildOcrGroupNode(authorKey, docs, term) {
     ocrMakeActivatable(header, function() {
         var hidden = children.classList.toggle('hidden');
         arrow.textContent = hidden ? '+' : '−';
-        if (hidden) delete ocrOpenGroups[authorKey]; else ocrOpenGroups[authorKey] = true;
+        if (hidden) delete ocrOpenGroups[ocrOpenKey(authorKey)]; else ocrOpenGroups[ocrOpenKey(authorKey)] = true;
     });
     wrap.appendChild(header);
     wrap.appendChild(children);
@@ -6555,9 +6580,10 @@ function ocrRevealDocument(id) {
     var d = null;
     ocrDocs.forEach(function(x) { if (x.id === id) d = x; });
     if (!d || d.kind === 'article') return;
-    var changed = !ocrOpenBooks[d.id] || !ocrOpenGroups[d.author];
+    var gk = ocrOpenKey(ocrGroupKeyOf(d));
+    var changed = !ocrOpenBooks[d.id] || !ocrOpenGroups[gk];
     ocrOpenBooks[d.id] = true;
-    ocrOpenGroups[d.author] = true;
+    ocrOpenGroups[gk] = true;
     if (changed) renderOcrPanel();
 }
 // ══════════════════════════════════════════════════════════════
