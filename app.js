@@ -694,10 +694,18 @@ function isReaderRestorePending() { return readerRestoreDone !== readerRestoreSe
 // debounce window doesn't lose the last few hundred ms of scrolling).
 function captureActiveTabScroll() {
     var tab = getActiveTab();
+    if (tab && isScannedTab(tab)) { captureScannedScroll(tab); return; }
     if (!tab || !tab.bookId || !tab.slidesData.length) return;
     if (isReaderRestorePending()) return;
     var anchor = getCurrentTopSlideInfo();
     if (anchor) tab.scrollPos = { slideNumber: anchor.slideNumber, offset: anchor.offset };
+}
+
+// Scanned tab: remember how far down the current page the view is (see ScannedPane.getScrollAnchor).
+function captureScannedScroll(tab) {
+    if (!scannedViewShown || !ScannedPane || !ScannedPane.isLoaded() || scannedPageGuard) return;   // a restore is still in flight
+    var a = ScannedPane.getScrollAnchor();
+    if (a && a.page === tab.ocrPdfPage) tab.ocrOffset = a.frac;
 }
 
 function saveSession() {
@@ -939,6 +947,7 @@ function saveTabsToServer(opts) {
             // Scanned tabs only (ignored for library tabs): ocrPdfPage is a PDF page, never a printed one.
             ocrPdfPage: t.ocrPdfPage,
             ocrZoom: t.ocrZoom,
+            ocrOffset: t.ocrOffset || 0,
             ocrTextPanel: !!t.ocrTextPanel,
             ocrHighlight: t.ocrHighlight !== false,
             ocrQuery: t.ocrQuery || null,
@@ -1048,6 +1057,7 @@ function restoreTabsFromServer() {
         if (t.type === 'scanned') {
             t.ocrPdfPage = s.ocrPdfPage || null;
             t.ocrZoom = s.ocrZoom || 1;
+            t.ocrOffset = s.ocrOffset || 0;
             t.ocrTextPanel = !!s.ocrTextPanel;
             t.ocrHighlight = s.ocrHighlight !== false;
             t.ocrQuery = s.ocrQuery || null;
@@ -5960,6 +5970,8 @@ function setupScannedReader() {
         observeResize: true             // fit-width follows the frame (window resize, text panel opening)
     });
     ScannedPane.setHighlightProvider(scannedHighlightProvider);
+    // Scrolling inside the page is saved too (debounced), so the exact spot survives tab switches and reopening the app.
+    scannedEls.viewer.addEventListener('scroll', function() { if (scannedViewShown) scheduleTabsSave(); }, { passive: true });
 
     scannedEls.jumpBtn.addEventListener('click', scannedDoJump);
     scannedEls.jumpInput.addEventListener('keydown', function(e) { if (e.key === 'Enter') scannedDoJump(); });
@@ -6054,6 +6066,7 @@ function becomeScannedTab(tab, id, title, query) {
     tab.pdfPaneState = null;
     tab.focusState = null;
     tab.ocrPdfPage = null;
+    tab.ocrOffset = 0;
     tab.ocrZoom = uiStateGet(UI_STATE_OCR_ZOOM_KEY, 1) || 1;     // new scanned document: start at the last chosen zoom
     tab.ocrQuery = query || null;
     tab.ocrGone = false;
@@ -6159,6 +6172,7 @@ function activateScannedTab(tab, jump) {
         if (seq !== scannedLoadSeq) return;
         var page = scannedResolvePage(s, explicit ? jump : { pdfPage: tab.ocrPdfPage }, 0);
         tab.ocrPdfPage = page;
+        if (explicit) tab.ocrOffset = 0;        // an explicit jump (TOC, search, citation) lands on the page's top
         if (tab.ocrGone) { tab.ocrGone = false; renderTabStrip(); }
         scannedRefreshTabTitle(tab);
         if (ocrPinnedToc && ocrPinnedToc.id === id) ocrPinnedToc.until = Date.now() + 2500;
@@ -6194,7 +6208,7 @@ function scannedOnPdfError(err) {
 
 function scannedLoadPdf(tab, page, seq, reveal) {
     scannedPageGuard = { page: page, until: Date.now() + 2500 };
-    return ScannedPane.load(tab.bookId, page).then(function() {
+    return ScannedPane.load(tab.bookId, page, tab.ocrOffset || 0).then(function() {
         if (seq !== scannedLoadSeq) return;
         if (reveal) ScannedPane.revealHighlightOnPage(page);     // opened from a search hit: show the matched word
         scannedSetMessage(null);
