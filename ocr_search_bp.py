@@ -1003,6 +1003,7 @@ def ocr_library():
             'id': to_ocr_id(r['id']), 'db_id': r['id'], 'source': 'ocr',
             'title': r['title'], 'author': r['author'] or None, 'volume': r['volume'] or None,
             'kind': kind,
+            'category': (r['category'] if 'category' in keys else None) or None,
             'page_count': r['total_pages'] or r['n_pages'], 'pages_done': r['n_done'],
             'pdf_missing': resolve_pdf(r['file_path'], r['file_name']) is None})
     return jsonify({'status': 'ok', 'id_base': cfg()['id_base'], 'books': books})
@@ -1018,10 +1019,13 @@ def ocr_library_version():
         return _no_db()
     conn = connect()
     try:
-        n, last, meta = conn.execute(
-            "SELECT COUNT(*), COALESCE(MAX(updated_at), ''), "
-            "COALESCE(SUM(LENGTH(COALESCE(title,'')) + LENGTH(COALESCE(author,'')) + LENGTH(COALESCE(volume,'')) "
-            "+ LENGTH(COALESCE(kind,''))), 0) FROM books").fetchone()
+        sql = ("SELECT COUNT(*), COALESCE(MAX(updated_at), ''), "
+               "COALESCE(SUM(LENGTH(COALESCE(title,'')) + LENGTH(COALESCE(author,'')) + LENGTH(COALESCE(volume,'')) "
+               "+ LENGTH(COALESCE(kind,''))%s), 0) FROM books")
+        try:
+            n, last, meta = conn.execute(sql % " + LENGTH(COALESCE(category,''))").fetchone()
+        except sqlite3.OperationalError:                # older database without the category column
+            n, last, meta = conn.execute(sql % "").fetchone()
         try:
             sn, smax = conn.execute("SELECT COUNT(*), COALESCE(MAX(id), 0) FROM sections").fetchone()
         except sqlite3.OperationalError:                # pipeline has not produced sections yet
