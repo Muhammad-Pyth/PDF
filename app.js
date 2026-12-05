@@ -5750,6 +5750,7 @@ function renderOcrPanel() {
         });
         ocrBooksTree.appendChild(bfrag);
     }
+    ocrScroll.classList.toggle('ocr-filtering', !!term);      // a filter shows its matches even in a collapsed section
     ocrScroll.scrollTop = scrollTop;
     updateOcrCurrentMarks();
 }
@@ -5775,6 +5776,24 @@ function updateOcrGroupToggle() {
         if (b && b.dataset.mode) setOcrGroupMode(b.dataset.mode);
     });
     updateOcrGroupToggle();
+})();
+
+// المقالات / الكتب: a click on a section title (not on the buttons inside it) collapses / expands its list.
+// The choice is remembered per section; while a filter is active the matches show regardless.
+var ocrCollapseKeys = { 'ocr-articles-section': 'ocr_articles_collapsed', 'ocr-books-section': 'ocr_books_collapsed' };
+(function() {
+    Object.keys(ocrCollapseKeys).forEach(function(id) {
+        var sec = document.getElementById(id);
+        var title = sec ? sec.querySelector('.ocr-section-title') : null;
+        if (!title) return;
+        sec.classList.toggle('ocr-collapsed', uiStateGet(ocrCollapseKeys[id], false) === true);
+        title.addEventListener('click', function(e) {
+            if (e.target.closest && e.target.closest('.ocr-group-toggle')) return;
+            var collapsed = !sec.classList.contains('ocr-collapsed');
+            sec.classList.toggle('ocr-collapsed', collapsed);
+            uiStateSet(ocrCollapseKeys[id], collapsed);
+        });
+    });
 })();
 
 function buildOcrArticleRow(d) {
