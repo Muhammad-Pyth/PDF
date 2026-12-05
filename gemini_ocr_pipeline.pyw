@@ -58,6 +58,7 @@ except ImportError:
     sqlite_vec, VEC_OK = None, False
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox, simpledialog, scrolledtext
+import tkinter.font as tkfont
 
 try:                                        # optional drag & drop (pip install tkinterdnd2)
     from tkinterdnd2 import TkinterDnD, DND_FILES
@@ -1925,6 +1926,318 @@ CATEGORIES = ("أصول الفقه", "البلاغة", "التاريخ", "الت
               "كتب السنة", "كتب عامة", "مسائل فقهية", "المنطق")
 
 
+# ---- editing support: keyboard shortcuts, right-click menu, selectable labels --------------------------------------
+_EDIT_CLASSES = ("TEntry", "Entry", "TCombobox", "TSpinbox", "Spinbox", "Text")
+_undo_hist = {}
+
+
+def _w_editable(w):
+    try:
+        return str(w.cget("state")) == "normal"
+    except tk.TclError:
+        return True
+
+
+def _w_selected(w):
+    """Selected text of an entry / text widget (also works for masked key fields)."""
+    try:
+        if isinstance(w, tk.Text):
+            return w.get("sel.first", "sel.last")
+        if w.selection_present():
+            return w.get()[w.index("sel.first"):w.index("sel.last")]
+    except tk.TclError:
+        pass
+    return ""
+
+
+def _w_delete_selection(w):
+    try:
+        if isinstance(w, tk.Text):
+            if w.tag_ranges("sel"):
+                w.delete("sel.first", "sel.last")
+        elif w.selection_present():
+            w.delete("sel.first", "sel.last")
+    except tk.TclError:
+        pass
+
+
+def _hist_for(w):
+    h = _undo_hist.get(str(w))
+    if h is None:
+        h = _undo_hist[str(w)] = {"v": [w.get()], "r": [], "t": 0.0}
+    return h
+
+
+def _record(w, step=False):
+    """Remembers the field's value for undo; typing within 0.8 s counts as one step (cut / paste are always their own)."""
+    if isinstance(w, tk.Text) or not _w_editable(w):
+        return
+    try:
+        cur = w.get()
+    except tk.TclError:
+        return
+    h = _hist_for(w)
+    if cur == h["v"][-1]:
+        return
+    now = time.time()
+    if not step and now - h["t"] < 0.8 and len(h["v"]) > 1:
+        h["v"][-1] = cur
+    else:
+        h["v"].append(cur)
+    h["t"], h["r"] = (0.0 if step else now), []
+    del h["v"][:-200]
+
+
+def _on_focus_in(event):
+    w = event.widget
+    try:
+        if isinstance(w, tk.Text):
+            if not int(w.cget("undo")):
+                w.configure(undo=True, maxundo=200)
+        else:
+            h = _undo_hist.get(str(w))
+            cur = w.get()
+            if h is None or h["v"][-1] != cur:        # first visit, or changed by the program meanwhile
+                _undo_hist[str(w)] = {"v": [cur], "r": [], "t": 0.0}
+    except tk.TclError:
+        pass
+
+
+def _w_copy(w):
+    t = _w_selected(w)
+    if t:
+        w.clipboard_clear()
+        w.clipboard_append(t)
+    return "break"
+
+
+def _w_cut(w):
+    t = _w_selected(w)
+    if not t:
+        return "break"
+    w.clipboard_clear()
+    w.clipboard_append(t)
+    if _w_editable(w):
+        _record(w)
+        _w_delete_selection(w)
+        _record(w, True)
+    return "break"
+
+
+def _w_paste(w):
+    if not _w_editable(w):
+        return "break"
+    try:
+        t = w.clipboard_get()
+    except tk.TclError:
+        return "break"
+    if not isinstance(w, tk.Text) and ("\n" in t or "\r" in t):
+        t = t.replace("\r", "").replace("\n", " ").strip()       # one-line fields: no line breaks
+    _record(w)
+    _w_delete_selection(w)
+    w.insert("insert", t)
+    if isinstance(w, tk.Text):
+        w.see("insert")
+        w.edit_separator()
+    else:
+        _record(w, True)
+    return "break"
+
+
+def _w_select_all(w):
+    try:
+        if isinstance(w, tk.Text):
+            w.tag_add("sel", "1.0", "end-1c")
+        else:
+            w.selection_range(0, "end")
+            w.icursor("end")
+    except tk.TclError:
+        pass
+    return "break"
+
+
+def _w_undo(w, redo=False):
+    if isinstance(w, tk.Text):
+        try:
+            (w.edit_redo if redo else w.edit_undo)()
+        except tk.TclError:
+            pass
+        return "break"
+    if not _w_editable(w):
+        return "break"
+    _record(w)
+    h = _hist_for(w)
+    if redo:
+        if not h["r"]:
+            return "break"
+        h["v"].append(h["r"].pop())
+    else:
+        if len(h["v"]) < 2:
+            return "break"
+        h["r"].append(h["v"].pop())
+    h["t"] = 0.0
+    w.delete(0, "end")
+    w.insert(0, h["v"][-1])
+    w.icursor("end")
+    return "break"
+
+
+def _w_menu(event):
+    """Right-click menu: appears exactly where the mouse was clicked."""
+    w = event.widget
+    try:
+        w.focus_set()
+    except tk.TclError:
+        pass
+    sel, ed = bool(_w_selected(w)), _w_editable(w)
+    try:
+        clip = bool(w.clipboard_get())
+    except tk.TclError:
+        clip = False
+    m = tk.Menu(w, tearoff=0)
+    m.add_command(label="Cut", command=lambda: _w_cut(w), state="normal" if (sel and ed) else "disabled")
+    m.add_command(label="Copy", command=lambda: _w_copy(w), state="normal" if sel else "disabled")
+    m.add_command(label="Paste", command=lambda: _w_paste(w), state="normal" if (ed and clip) else "disabled")
+    m.add_separator()
+    m.add_command(label="Select all", command=lambda: _w_select_all(w))
+    try:
+        m.tk_popup(event.x_root, event.y_root)
+    finally:
+        m.grab_release()
+    w.after(300, m.destroy)
+    return "break"
+
+
+_CTRL_KEYCODES = {67: "copy", 86: "paste", 88: "cut", 65: "all", 90: "undo", 89: "redo"}   # Windows virtual keys
+
+
+def _w_ctrl_keycode(event):
+    """Ctrl+C/V/X/A/Z/Y with a non-Latin keyboard layout (e.g. Arabic): the shortcut is recognised by key position."""
+    if sys.platform != "win32":
+        return None
+    act = _CTRL_KEYCODES.get(event.keycode)
+    if not act or event.keysym.lower() in ("c", "v", "x", "a", "z", "y"):    # Latin layout: class bindings handle it
+        return None
+    w = event.widget
+    try:
+        if w.winfo_class() not in _EDIT_CLASSES:
+            return None
+    except Exception:
+        return None
+    {"copy": _w_copy, "paste": _w_paste, "cut": _w_cut, "all": _w_select_all,
+     "undo": _w_undo, "redo": lambda x: _w_undo(x, True)}[act](w)
+    return "break"
+
+
+_SEL_FONTS = {}
+
+
+class SelLabel(ttk.Entry):
+    """Drop-in for ttk.Label whose text can be selected with the mouse and copied (Ctrl+C or right-click)."""
+    _JUSTIFY = {"w": "left", "nw": "left", "sw": "left", "e": "right", "ne": "right", "se": "right",
+                "center": "center", "n": "center", "s": "center"}
+    _DROP = ("wraplength", "compound", "image", "padding", "relief", "borderwidth", "underline", "cursor")
+
+    def __init__(self, master=None, **kw):
+        text = kw.pop("text", "")
+        self._var = kw.pop("textvariable", None) or tk.StringVar(master=master, value=text)
+        anchor = kw.pop("anchor", None)
+        for k in self._DROP:
+            kw.pop(k, None)
+        if anchor and "justify" not in kw:
+            kw["justify"] = self._JUSTIFY.get(str(anchor), "left")
+        self._auto_w = "width" not in kw
+        kw.setdefault("style", "Sel.TEntry")
+        super().__init__(master, textvariable=self._var, state="readonly", takefocus=0, **kw)
+        self._var.trace_add("write", lambda *_: self._fit())
+        self._fit()
+
+    def _fit(self):
+        """Width that fits the text, measured in the label's own font (like a normal label)."""
+        if self._auto_w:
+            try:
+                spec = ttk.Style(self).lookup("Sel.TEntry", "font") or "TkDefaultFont"
+                f = _SEL_FONTS.get(spec) or _SEL_FONTS.setdefault(spec, tkfont.Font(root=self, font=spec))
+                n = -(-f.measure(self._var.get()) // max(f.measure("0"), 1))        # ceil, in '0' widths
+                ttk.Entry.configure(self, width=max(n, 1))
+            except tk.TclError:
+                pass
+
+    def configure(self, cnf=None, **kw):
+        if cnf:
+            kw.update(cnf)
+        if not kw:
+            return super().configure()
+        if "text" in kw:
+            self._var.set(kw.pop("text"))
+        if "anchor" in kw:
+            kw["justify"] = self._JUSTIFY.get(str(kw.pop("anchor")), "left")
+        if "width" in kw:
+            self._auto_w = False
+        for k in self._DROP:
+            kw.pop(k, None)
+        if kw:
+            super().configure(**kw)
+        return None
+
+    config = configure
+
+    def cget(self, key):
+        return self._var.get() if key == "text" else super().cget(key)
+
+    __getitem__ = cget
+
+    def __setitem__(self, key, value):
+        self.configure(**{key: value})
+
+
+class SelDialogLabel(SelLabel):
+    """Selectable label for the plain prompt boxes of tkinter.simpledialog: takes the colour of the box it sits in."""
+    def __init__(self, master=None, **kw):
+        try:
+            bg = str(master.cget("background"))
+        except (tk.TclError, AttributeError):
+            bg = ""
+        if bg and "style" not in kw:
+            name = "D" + "".join(c for c in bg if c.isalnum()) + ".Sel.TEntry"
+            st = ttk.Style(master)
+            flat = [("readonly", bg), ("disabled", bg), ("!disabled", bg)]
+            st.configure(name, fieldbackground=bg, background=bg)
+            st.map(name, fieldbackground=flat, background=flat, readonlybackground=flat)
+            kw["style"] = name
+        super().__init__(master, **kw)
+
+
+def install_edit_support(root, style, bg, fg, sel_bg):
+    """Clipboard / undo shortcuts and a right-click menu for every entry and text box (also in dialogs), and
+    labels whose text can be selected and copied. Call once, after the theme and before the widgets are built."""
+    style.layout("Sel.TEntry", [("Entry.padding", {"sticky": "nswe", "children": [
+        ("Entry.textarea", {"sticky": "nswe"})]})])
+    style.configure("Sel.TEntry", fieldbackground=bg, background=bg, foreground=fg, padding=0, borderwidth=0,
+                    insertwidth=0, selectbackground=sel_bg, selectforeground=fg)
+    flat = [("readonly", bg), ("disabled", bg), ("!disabled", bg)]
+    style.map("Sel.TEntry", fieldbackground=flat, background=flat, readonlybackground=flat,
+              foreground=[("readonly", fg), ("disabled", fg)])
+    style.configure("Sel.TEntry", font=style.lookup("TLabel", "font") or style.lookup(".", "font") or "TkDefaultFont")
+    ttk.Label = SelLabel
+    simpledialog.Label = SelDialogLabel
+    for cls in _EDIT_CLASSES:
+        root.bind_class(cls, "<<Copy>>", lambda e: _w_copy(e.widget))
+        root.bind_class(cls, "<<Cut>>", lambda e: _w_cut(e.widget))
+        root.bind_class(cls, "<<Paste>>", lambda e: _w_paste(e.widget))
+        for k in ("a", "A"):
+            root.bind_class(cls, f"<Control-Key-{k}>", lambda e: _w_select_all(e.widget))
+        for k in ("z", "Z"):
+            root.bind_class(cls, f"<Control-Key-{k}>", lambda e: _w_undo(e.widget, bool(e.state & 1)))
+        for k in ("y", "Y"):
+            root.bind_class(cls, f"<Control-Key-{k}>", lambda e: _w_undo(e.widget, True))
+        root.bind_class(cls, "<Button-3>", _w_menu)
+        root.bind_class(cls, "<KeyRelease>", lambda e: _record(e.widget), add="+")
+        root.bind_class(cls, "<FocusIn>", _on_focus_in, add="+")
+    root.bind_class("Text", "<Button-1>", lambda e: e.widget.focus_set(), add="+")
+    root.bind_all("<Control-KeyPress>", _w_ctrl_keycode, add="+")
+
+
 class App:
     def __init__(self):
         self.dnd = None                      # 'tkdnd' | 'windnd' | None (drag & drop backend actually in use)
@@ -2033,6 +2346,7 @@ class App:
                     bordercolor=teal, lightcolor=orange, darkcolor=or_d)
         s.configure("Vertical.TScrollbar", background=teal, troughcolor=teal_l, bordercolor=teal_l,
                     arrowcolor="#ffffff")
+        install_edit_support(r, s, bg, "#12383a", or_l)
         self._txt_style = {"background": "#fbfefd", "foreground": "#12383a", "insertbackground": teal_d,
                            "selectbackground": or_l, "selectforeground": "#12383a",
                            "highlightthickness": 1, "highlightbackground": teal_l,
