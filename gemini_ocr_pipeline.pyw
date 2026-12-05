@@ -59,6 +59,8 @@ except ImportError:
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox, simpledialog, scrolledtext
 import tkinter.font as tkfont
+import ctypes
+from types import SimpleNamespace
 
 try:                                        # optional drag & drop (pip install tkinterdnd2)
     from tkinterdnd2 import TkinterDnD, DND_FILES
@@ -1926,6 +1928,454 @@ CATEGORIES = ("أصول الفقه", "البلاغة", "التاريخ", "الت
               "كتب السنة", "كتب عامة", "مسائل فقهية", "المنطق")
 
 
+# ---------------------------------------------------------------------------
+# NativeWinEntry -- Arabic-safe text field (Win32 "EDIT" control)
+#
+# Tk's own Entry draws a partly highlighted string as separate left-to-right
+# pieces, which makes Arabic text overlap while it is being selected. A real
+# Windows EDIT control lets Windows (Uniscribe) draw the text and the highlight
+# together, so partial selection of Arabic text renders correctly.
+# make_text_entry() is used for the fields that can contain Arabic; it falls
+# back to a normal ttk.Entry if anything about the native control fails.
+# ---------------------------------------------------------------------------
+if sys.platform == "win32":
+    from collections import deque
+    from ctypes import wintypes
+
+    LRESULT, UINT_PTR, DWORD_PTR = ctypes.c_ssize_t, ctypes.c_size_t, ctypes.c_size_t
+    WPARAM, LPARAM = wintypes.WPARAM, wintypes.LPARAM
+    HWND, HDC, HFONT, HBRUSH = wintypes.HWND, wintypes.HDC, wintypes.HFONT, wintypes.HBRUSH
+    SUBCLASSPROC = ctypes.WINFUNCTYPE(LRESULT, HWND, wintypes.UINT, WPARAM, LPARAM, UINT_PTR, DWORD_PTR)
+
+    # Private DLL handles, so the argtypes set here never touch ctypes.windll used elsewhere
+    _u32, _g32 = ctypes.WinDLL("user32", use_last_error=True), ctypes.WinDLL("gdi32", use_last_error=True)
+    _cc32, _k32 = ctypes.WinDLL("comctl32", use_last_error=True), ctypes.WinDLL("kernel32", use_last_error=True)
+    _i, _DW, _B, _WS = ctypes.c_int, wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR
+    for _fn, _args, _res in (
+        (_k32.GetModuleHandleW, [_WS], wintypes.HMODULE), (_u32.IsWindow, [HWND], _B),
+        (_u32.CreateWindowExW, [_DW, _WS, _WS, _DW, _i, _i, _i, _i, HWND, wintypes.HMENU, wintypes.HINSTANCE, wintypes.LPVOID], HWND),
+        (_u32.DestroyWindow, [HWND], _B), (_u32.MoveWindow, [HWND, _i, _i, _i, _i, _B], _B),
+        (_u32.LoadCursorW, [wintypes.HINSTANCE, wintypes.LPVOID], wintypes.HANDLE), (_u32.SetCursor, [wintypes.HANDLE], wintypes.HANDLE),
+        (_u32.GetMessageTime, [], wintypes.LONG), (_u32.GetDoubleClickTime, [], wintypes.UINT), (_u32.GetSystemMetrics, [_i], _i),
+        (_u32.SetFocus, [HWND], HWND), (_u32.GetFocus, [], HWND), (_u32.GetKeyState, [_i], ctypes.c_short),
+        (_u32.GetWindowTextLengthW, [HWND], _i), (_u32.GetWindowTextW, [HWND, wintypes.LPWSTR, _i], _i),
+        (_u32.SetWindowTextW, [HWND, _WS], _B), (_u32.SendMessageW, [HWND, wintypes.UINT, WPARAM, LPARAM], LRESULT),
+        (_u32.GetWindowLongW, [HWND, _i], wintypes.LONG), (_u32.SetWindowLongW, [HWND, _i, wintypes.LONG], wintypes.LONG),
+        (_u32.InvalidateRect, [HWND, wintypes.LPVOID, _B], _B), (_g32.DeleteObject, [wintypes.HGDIOBJ], _B),
+        (_g32.CreateFontW, [_i] * 5 + [_DW] * 8 + [_WS], HFONT), (_g32.CreateSolidBrush, [_DW], HBRUSH),
+        (_g32.SetTextColor, [HDC, _DW], _DW), (_g32.SetBkColor, [HDC, _DW], _DW),
+        (_cc32.SetWindowSubclass, [HWND, SUBCLASSPROC, UINT_PTR, DWORD_PTR], _B),
+        (_cc32.RemoveWindowSubclass, [HWND, SUBCLASSPROC, UINT_PTR], _B),
+        (_cc32.DefSubclassProc, [HWND, wintypes.UINT, WPARAM, LPARAM], LRESULT),
+    ):
+        _fn.argtypes, _fn.restype = _args, _res
+
+    # WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | ES_AUTOHSCROLL
+    WS_EDIT_BASE, GWL_EXSTYLE, WS_EX_RTL_OPTS = 0x54000080, -20, 0x00003000  # RTL_OPTS = WS_EX_RIGHT | WS_EX_RTLREADING
+    WM_SETFOCUS, WM_KILLFOCUS, WM_SETFONT, WM_CONTEXTMENU, WM_NCDESTROY = 0x07, 0x08, 0x30, 0x7B, 0x82
+    WM_KEYDOWN, WM_CHAR, WM_COMMAND, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC = 0x100, 0x102, 0x111, 0x133, 0x138
+    EM_GETSEL, EM_SETSEL, EM_REPLACESEL, EM_SETMARGINS, EN_CHANGE = 0xB0, 0xB1, 0xC2, 0xD3, 0x300
+    VK_LBUTTON, VK_TAB, VK_RETURN, VK_SHIFT, VK_CONTROL, VK_MENU = 0x01, 0x09, 0x0D, 0x10, 0x11, 0x12
+    WM_SETCURSOR, HTCLIENT, IDC_IBEAM = 0x20, 1, 32513
+    WM_LBUTTONDOWN, WM_LBUTTONDBLCLK, SM_CXDOUBLECLK, SM_CYDOUBLECLK = 0x201, 0x203, 36, 37
+    _IBEAM = _u32.LoadCursorW(None, IDC_IBEAM)  # shared system cursor: never needs freeing
+
+    class NativeWinEntry(tk.Frame):
+        """Win32 EDIT control inside a themed tk.Frame, with the ttk.Entry methods this app uses."""
+        _instances = {}        # EDIT hwnd -> widget, for every live native field
+        _click_hooked = False
+
+        def __init__(self, parent, textvariable=None, width=20, font=None,
+                     bg=None, fg=None, border_color=None, focus_color=None):
+            # Colours come from the app's own TEntry style, so a native field looks like its ttk neighbours
+            st = ttk.Style(parent)
+
+            def look(opt, default, *state):
+                try:
+                    return st.lookup("TEntry", opt, list(state) or None) or default
+                except tk.TclError:
+                    return default
+            bg, fg = bg or look("fieldbackground", "#FFFDF9"), fg or look("foreground", "#2B2620")
+            border_color = border_color or look("bordercolor", "#D8C6A8")
+            focus_color = focus_color or look("bordercolor", border_color, "focus")
+            super().__init__(parent, bg=bg, bd=0, highlightthickness=2,  # ttk's clam entry border is 2px
+                             highlightbackground=border_color, highlightcolor=focus_color, takefocus=1, cursor="xterm")
+            self._hwnd = self._host_hwnd = self._hfont = self._hbrush = None
+            self._border, self._focus_col = border_color, focus_color
+            self._var, self._trace_id, self._syncing, self._closed = textvariable, None, False, False
+            self._ret_cbs, self._ctx_cbs = [], []
+            self._q, self._sync_pending = deque(), False  # work queued by the Win32 handlers
+            self._dblclick = None  # (time, x, y) of the last double-click, to recognise a triple-click
+            try:
+                self._build(width, font, bg, fg)
+            except Exception:
+                try:
+                    self.destroy()
+                except tk.TclError:
+                    pass
+                raise
+
+        def _build(self, width, font, bg, fg):
+            if font is None:  # same font a ttk.Entry uses, so the field looks like its neighbours
+                actual = tkfont.Font(root=self.winfo_toplevel(), name="TkTextFont", exists=True).actual()
+                fam, sz, bold = actual["family"], int(actual["size"]), actual["weight"] == "bold"
+            else:
+                fam, sz = font[0], int(font[1]) if len(font) > 1 else 10
+                bold = any("bold" in str(s).lower() for s in font[2:])
+            mf = tkfont.Font(root=self.winfo_toplevel(), family=fam, size=sz, weight="bold" if bold else "normal")
+            line_h = mf.metrics("linespace") + 1
+            # Outer size = exactly what a ttk.Entry of this width asks for, so rows line up with the old fields
+            try:
+                probe = ttk.Entry(self.master, width=int(width))
+                out_w, out_h = probe.winfo_reqwidth(), probe.winfo_reqheight()
+                probe.destroy()
+            except tk.TclError:
+                out_w, out_h = max(6, mf.measure("0")) * int(width) + 12, line_h + 5
+            req_w = max(40, out_w - 4)
+            self.configure(width=out_w, height=out_h)
+            self.pack_propagate(False)
+            self._host = tk.Frame(self, bg=bg, width=req_w, height=line_h, bd=0, highlightthickness=0, takefocus=0, cursor="xterm")
+            self._host.pack(fill="x", expand=True)  # fixed height, centred vertically; EDIT fills it
+
+            self._fg_ref, self._bg_ref = self._colorref(fg), self._colorref(bg)
+            self._hbrush = _g32.CreateSolidBrush(self._bg_ref)
+            px_h = sz if sz < 0 else -max(1, int(round(sz * self.winfo_fpixels("1i") / 72.0)))  # sz<0 means pixels
+            self._hfont = _g32.CreateFontW(px_h, 0, 0, 0, 700 if bold else 400, 0, 0, 0, 1, 0, 0, 5, 0, fam)
+            self._host_hwnd = self._host.winfo_id()
+            self._hwnd = _u32.CreateWindowExW(0, "EDIT", "", WS_EDIT_BASE, 0, 0, req_w, line_h,
+                                              self._host_hwnd, None, _k32.GetModuleHandleW(None), None)
+            if not self._hwnd:
+                raise OSError("could not create the native EDIT control")
+            _u32.SendMessageW(self._hwnd, WM_SETFONT, self._hfont, 1)
+            _u32.SendMessageW(self._hwnd, EM_SETMARGINS, 3, (2 << 16) | 2)
+
+            self._e_proc, self._h_proc = SUBCLASSPROC(self._on_edit_msg), SUBCLASSPROC(self._on_host_msg)
+            if not (_cc32.SetWindowSubclass(self._hwnd, self._e_proc, 1, 0)
+                    and _cc32.SetWindowSubclass(self._host_hwnd, self._h_proc, 2, 0)):
+                raise OSError("could not subclass the native EDIT control")
+            if self._var is not None:
+                if self._var.get():
+                    _u32.SetWindowTextW(self._hwnd, str(self._var.get()))
+                self._trace_id = self._var.trace_add("write", self._on_var_write)
+
+            self._host.bind("<Configure>", lambda e: self._valid() and _u32.MoveWindow(
+                self._hwnd, 0, 0, max(1, e.width), max(1, e.height), True))
+            super().bind("<FocusIn>", lambda _e: self.after_idle(self.focus_set))
+            super().bind("<Button-1>", lambda _e: self.focus_set())
+            super().bind("<Destroy>", self._on_destroy)
+            self.after(15, self._poll)
+            NativeWinEntry._instances[self._hwnd] = self
+            if not NativeWinEntry._click_hooked:  # one app-wide hook, installed by the first native field
+                NativeWinEntry._click_hooked = True
+                self.bind_all("<ButtonPress>", NativeWinEntry._on_any_click, add="+")
+
+        # ---- helpers -------------------------------------------------------
+        def _valid(self):
+            return bool(self._hwnd and _u32.IsWindow(self._hwnd))
+
+        def _colorref(self, c):
+            r, g, b = (v >> 8 for v in self.winfo_rgb(c))
+            return r | (g << 8) | (b << 16)
+
+        # Windows counts UTF-16 units, Python counts code points; convert between them
+        @staticmethod
+        def _py_to_u16(t, idx):
+            return len(t[:max(0, min(idx, len(t)))].encode("utf-16-le")) // 2
+
+        @staticmethod
+        def _u16_to_py(t, u16):
+            raw = t.encode("utf-16-le")
+            return 0 if u16 <= 0 else len(raw[:min(u16 * 2, len(raw))].decode("utf-16-le", errors="ignore"))
+
+        def _raw_sel(self):
+            s, e = wintypes.DWORD(0), wintypes.DWORD(0)
+            if self._valid():
+                _u32.SendMessageW(self._hwnd, EM_GETSEL, ctypes.addressof(s), ctypes.addressof(e))
+            return int(s.value), int(e.value)
+
+        def _resolve(self, idx, t=None):
+            t = self.get() if t is None else t
+            if isinstance(idx, int) or str(idx).lstrip("-").isdigit():
+                return max(0, min(int(idx), len(t)))
+            s, (u_s, u_e) = str(idx), self._raw_sel()
+            if s == str(tk.END):
+                return len(t)
+            if s == str(tk.INSERT):
+                return self._u16_to_py(t, u_e)
+            if s in (str(tk.SEL_FIRST), str(tk.SEL_LAST)) and u_s != u_e:
+                return self._u16_to_py(t, min(u_s, u_e) if s == str(tk.SEL_FIRST) else max(u_s, u_e))
+            raise tk.TclError(f'bad entry index "{idx}"')
+
+        # ---- Win32 message handling ---------------------------------------
+        # These run INSIDE Windows/Tcl message dispatch. Calling back into Tk from here (after, configure,
+        # variable access, winfo_*) crashes Python ("PyEval_RestoreThread: NULL tstate"), so the handlers only
+        # use Win32 calls and queue everything else for _poll(), which runs as an ordinary Tk timer callback.
+        # They return None to let Windows handle the message normally; exceptions are swallowed so a bug
+        # can never block typing or mouse input.
+        def _on_host_msg(self, hwnd, msg, wp, lp, _uid, _ref):
+            try:
+                r = self._host_msg(hwnd, msg, wp, lp)
+            except Exception:
+                r = None
+            return _cc32.DefSubclassProc(hwnd, msg, wp, lp) if r is None else r
+
+        def _on_edit_msg(self, hwnd, msg, wp, lp, _uid, _ref):
+            try:
+                r = self._edit_msg(hwnd, msg, wp, lp)
+            except Exception:
+                r = None
+            return _cc32.DefSubclassProc(hwnd, msg, wp, lp) if r is None else r
+
+        def _host_msg(self, hwnd, msg, wp, lp):
+            if msg in (WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC) and lp == self._hwnd:
+                _g32.SetTextColor(wp, self._fg_ref)
+                _g32.SetBkColor(wp, self._bg_ref)
+                return self._hbrush
+            if msg == WM_COMMAND and lp == self._hwnd and ((wp >> 16) & 0xFFFF) == EN_CHANGE:
+                self._queue("sync")
+            elif msg == WM_NCDESTROY:
+                _cc32.RemoveWindowSubclass(hwnd, self._h_proc, 2)
+            return None
+
+        def _queue(self, kind, *args):
+            if kind == "sync":
+                if self._sync_pending:
+                    return
+                self._sync_pending = True
+            self._q.append((kind, args))
+
+        def _edit_msg(self, hwnd, msg, wp, lp):
+            if msg in (WM_SETFOCUS, WM_KILLFOCUS):
+                self._queue("focus", msg == WM_SETFOCUS)
+            elif msg == WM_KEYDOWN:
+                ctrl, alt, shift = (bool(_u32.GetKeyState(k) & 0x8000) for k in (VK_CONTROL, VK_MENU, VK_SHIFT))
+                if wp == ord("A") and ctrl and not alt:  # Ctrl+A = select all (plain EDIT lacks it)
+                    _u32.SendMessageW(hwnd, EM_SETSEL, 0, -1)
+                    return 0
+                if wp == VK_RETURN:
+                    self._queue("return")
+                    return 0
+                if wp == VK_TAB and not ctrl and not alt:
+                    self._queue("tab", shift)
+                    return 0
+            elif msg == WM_LBUTTONDBLCLK:  # Windows selects the word; remember when/where for a possible 3rd click
+                self._dblclick = (_u32.GetMessageTime() & 0xFFFFFFFF, ctypes.c_short(lp & 0xFFFF).value,
+                                  ctypes.c_short((lp >> 16) & 0xFFFF).value)
+            elif msg == WM_LBUTTONDOWN and self._dblclick:  # 3rd click in quick succession = select all, like Tk's Entry
+                t0, x0, y0 = self._dblclick
+                self._dblclick = None
+                x, y = ctypes.c_short(lp & 0xFFFF).value, ctypes.c_short((lp >> 16) & 0xFFFF).value
+                if ((_u32.GetMessageTime() & 0xFFFFFFFF) - t0) & 0xFFFFFFFF <= _u32.GetDoubleClickTime() \
+                        and abs(x - x0) <= _u32.GetSystemMetrics(SM_CXDOUBLECLK) and abs(y - y0) <= _u32.GetSystemMetrics(SM_CYDOUBLECLK):
+                    _u32.SendMessageW(hwnd, EM_SETSEL, 0, -1)
+                    return 0
+            elif msg == WM_SETCURSOR and (lp & 0xFFFF) == HTCLIENT and _IBEAM:  # also sent while drag-selecting
+                _u32.SetCursor(_IBEAM)
+                return 1
+            elif msg == WM_CHAR and wp in (0x0D, 0x09, 0x01):  # swallow Enter/Tab/Ctrl+A so Windows doesn't beep
+                return 0
+            elif msg == WM_CONTEXTMENU and self._ctx_cbs:
+                # lp == -1: opened from the keyboard (Menu key / Shift+F10); position worked out later
+                pos = None if lp == -1 else (ctypes.c_short(lp & 0xFFFF).value, ctypes.c_short((lp >> 16) & 0xFFFF).value)
+                self._queue("context", pos)
+                return 0
+            elif msg == WM_NCDESTROY:
+                _cc32.RemoveWindowSubclass(hwnd, self._e_proc, 1)
+            return None
+
+        def _poll(self):
+            if self._closed:
+                return
+            while self._q:
+                kind, args = self._q.popleft()
+                try:
+                    getattr(self, "_do_" + kind)(*args)
+                except Exception:
+                    pass  # one failing action must not stop the others
+            try:
+                self.after(15, self._poll)
+            except tk.TclError:
+                pass
+
+        def _do_sync(self):
+            self._sync_pending = False
+            self._sync_var(to_var=True)
+
+        def _do_focus(self, gained):
+            self.configure(highlightbackground=self._focus_col if gained else self._border)
+            if gained:
+                self._claim_tk_focus()
+
+        def _do_return(self):
+            for cb in list(self._ret_cbs):
+                cb(SimpleNamespace(widget=self, keysym="Return"))
+
+        def _do_tab(self, back):
+            self._step_tab(back)
+
+        def _do_context(self, pos):
+            x, y = pos if pos else (self.winfo_rootx() + 12, self.winfo_rooty() + self.winfo_height())
+            for cb in list(self._ctx_cbs):
+                cb(SimpleNamespace(widget=self, x_root=x, y_root=y))
+
+        # ---- focus ---------------------------------------------------------
+        def focus_set(self):
+            if self._valid():
+                _u32.SetFocus(self._hwnd)
+
+        focus = focus_set
+
+        def _claim_tk_focus(self):
+            # A mouse click gives Windows focus to the EDIT without telling Tk. Tell Tk too, so the
+            # previously focused Tk field loses its caret and clicking it again works normally.
+            if self._closed or not self._valid():
+                return
+            try:
+                if _u32.GetKeyState(VK_LBUTTON) & 0x8000:  # mouse still down: don't disturb a drag-select
+                    self.after(40, self._claim_tk_focus)
+                elif _u32.GetFocus() == self._hwnd and self.focus_get() is not self:
+                    tk.Misc.focus_set(self)  # Tk-level focus; the <FocusIn> binding hands it back to the EDIT
+            except (tk.TclError, KeyError):
+                pass
+
+        @staticmethod
+        def _on_any_click(event):
+            # While an EDIT holds the real Windows focus, Tk's own click-to-focus on a normal Tk widget does not
+            # take it away (Tk only moves focus when it thinks its own window has it). So after any click on a
+            # non-native widget, hand real focus back to whichever widget Tk has chosen for that window.
+            try:
+                if _u32.GetFocus() not in NativeWinEntry._instances:
+                    return
+                w = event.widget
+                if isinstance(w, NativeWinEntry) or isinstance(getattr(w, "master", None), NativeWinEntry):
+                    return  # click on a native field's own border/padding
+                top = w.winfo_toplevel()
+                target = w.nametowidget(w.tk.call("focus", "-lastfor", top))
+                _u32.SetFocus(top.winfo_id())  # real focus onto a Tk window, so Tk will now act on its focus change
+                if isinstance(target, NativeWinEntry):
+                    target.focus_set()
+                elif target is not top:
+                    target.focus_force()
+            except (tk.TclError, KeyError, AttributeError):
+                pass
+
+        def _step_tab(self, back):
+            nxt = self.tk_focusPrev() if back else self.tk_focusNext()
+            if nxt is not None:
+                _u32.SetFocus(self.winfo_toplevel().winfo_id())
+                nxt.focus_set()
+
+        # ---- StringVar sync --------------------------------------------------
+        def _sync_var(self, to_var):
+            if self._var is None or self._syncing:
+                return
+            self._syncing = True
+            try:
+                if to_var:
+                    self._var.set(self.get())
+                elif self._valid() and (val := str(self._var.get())) != self.get():
+                    _u32.SetWindowTextW(self._hwnd, val)
+            finally:
+                self._syncing = False
+
+        def _on_var_write(self, *_):
+            self._sync_var(to_var=False)
+
+        # ---- ttk.Entry-compatible API -------------------------------------------
+        def get(self):
+            if not self._valid():
+                return self._var.get() if self._var is not None else ""
+            if (n := _u32.GetWindowTextLengthW(self._hwnd)) <= 0:
+                return ""
+            buf = ctypes.create_unicode_buffer(n + 1)
+            _u32.GetWindowTextW(self._hwnd, buf, n + 1)
+            return buf.value
+
+        def insert(self, index, string):
+            if string and self._valid():
+                pos = self._py_to_u16(t := self.get(), self._resolve(index, t))
+                buf = ctypes.create_unicode_buffer(str(string).replace("\r\n", " ").replace("\n", " ").replace("\r", " "))
+                _u32.SendMessageW(self._hwnd, EM_SETSEL, pos, pos)
+                _u32.SendMessageW(self._hwnd, EM_REPLACESEL, 1, ctypes.addressof(buf))
+                self._sync_var(to_var=True)
+
+        def delete(self, first, last=None):
+            if not self._valid():
+                return
+            t = self.get()
+            s = self._resolve(first, t)
+            e = self._resolve(last, t) if last is not None else s + 1
+            if s >= e:
+                return
+            if s == 0 and e >= len(t):
+                _u32.SetWindowTextW(self._hwnd, "")
+            else:
+                empty = ctypes.create_unicode_buffer("")
+                _u32.SendMessageW(self._hwnd, EM_SETSEL, self._py_to_u16(t, s), self._py_to_u16(t, e))
+                _u32.SendMessageW(self._hwnd, EM_REPLACESEL, 1, ctypes.addressof(empty))
+            self._sync_var(to_var=True)
+
+        def index(self, idx):
+            return self._resolve(idx)
+
+        def icursor(self, idx):
+            self.selection_range(idx, idx)
+
+        def selection_present(self):
+            s, e = self._raw_sel()
+            return s != e
+
+        def selection_range(self, start, end):
+            if self._valid():
+                t = self.get()
+                _u32.SendMessageW(self._hwnd, EM_SETSEL, self._py_to_u16(t, self._resolve(start, t)),
+                                  self._py_to_u16(t, self._resolve(end, t)))
+
+        def selection_clear(self):
+            self.icursor(tk.INSERT)
+
+        def bind(self, sequence=None, func=None, add=None):
+            # <Return> and <Button-3> come from the EDIT control, not from Tk, so they are routed here
+            cbs = self._ret_cbs if sequence in ("<Return>", "<KP_Enter>") else self._ctx_cbs if sequence == "<Button-3>" else None
+            if cbs is not None and callable(func):
+                if not add:
+                    cbs.clear()
+                cbs.append(func)
+                return None
+            return super().bind(sequence=sequence, func=func, add=add)
+
+        # ---- cleanup ---------------------------------------------------------
+        def _on_destroy(self, event):
+            if event.widget is not self or self._closed:
+                return
+            self._closed = True
+            NativeWinEntry._instances.pop(self._hwnd, None)
+            if self._var is not None and self._trace_id is not None:
+                try:
+                    self._var.trace_remove("write", self._trace_id)
+                except tk.TclError:
+                    pass
+            if self._valid():
+                _cc32.RemoveWindowSubclass(self._hwnd, self._e_proc, 1)
+                _u32.DestroyWindow(self._hwnd)
+            if self._host_hwnd and _u32.IsWindow(self._host_hwnd):
+                _cc32.RemoveWindowSubclass(self._host_hwnd, self._h_proc, 2)
+            for obj in (self._hfont, self._hbrush):
+                if obj:
+                    _g32.DeleteObject(obj)
+            self._hwnd = self._host_hwnd = self._hfont = self._hbrush = None
+
+
+def make_text_entry(parent, textvariable=None, width=20):
+    """Arabic-safe entry field on Windows; a plain ttk.Entry anywhere else or if the native control fails."""
+    if sys.platform == "win32":
+        try:
+            return NativeWinEntry(parent, textvariable=textvariable, width=width)
+        except Exception:
+            pass
+    return ttk.Entry(parent, textvariable=textvariable, width=width)
+
+
 # ---- editing support: keyboard shortcuts, right-click menu, selectable labels --------------------------------------
 _EDIT_CLASSES = ("TEntry", "Entry", "TCombobox", "TSpinbox", "Spinbox", "Text")
 _undo_hist = {}
@@ -2888,7 +3338,8 @@ class App:
             if var is vc:
                 e = ttk.Combobox(dlg, textvariable=var, values=cats, width=110)
             else:
-                e = ttk.Entry(dlg, textvariable=var, width=110)
+                e = make_text_entry(dlg, textvariable=var, width=110)     # Arabic-safe: titles/authors are mostly Arabic
+                e.bind("<Return>", lambda ev: ok())
             e.grid(row=r_, column=1, sticky="ew", padx=(0, 12), pady=6)
             ents.append(e)
         out = {"v": None}
