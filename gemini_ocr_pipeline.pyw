@@ -78,18 +78,20 @@ CFG_PATH = os.path.join(APP_DIR, "ocr_pipeline_config.json")
 DEFAULT_URL = "https://generativelanguage.googleapis.com/v1beta"
 
 # The model list lives in ocr_pipeline_config.json under "models" (created from this default the first time).
+# order = the model's position in the Model dropdown and in Rotate (1 = first); the place of the entry in the file
+# does not matter. Entries without a valid order go after the numbered ones, in file order.
 # status "Enable" = the model shows in the Model dropdown (and takes part in Rotate); "Disable" = hidden.
 # thinking = the lowest thinking level the model accepts; picking the model fills the Thinking field with it.
 DEFAULT_MODELS = [
-    {"name": "4 Hydrogen", "endpoint": "gemini-4-hydrogen", "thinking": "LOW", "status": "Enable"},
-    {"name": "3.8 Flash", "endpoint": "gemini-3.8-flash", "thinking": "LOW", "status": "Enable"},
-    {"name": "3.7 Flash", "endpoint": "gemini-3.7-flash", "thinking": "LOW", "status": "Enable"},
-    {"name": "3.6 Flash", "endpoint": "gemini-3.6-flash", "thinking": "MINIMAL", "status": "Enable"},
-    {"name": "3.5 Flash", "endpoint": "gemini-3.5-flash", "thinking": "MINIMAL", "status": "Enable"},
-    {"name": "3.5 Flash-Lite", "endpoint": "gemini-3.5-flash-lite", "thinking": "MINIMAL", "status": "Enable"},
-    {"name": "3.1 Flash-Lite", "endpoint": "gemini-3.1-flash-lite", "thinking": "MINIMAL", "status": "Enable"},
-    {"name": "3 Flash Preview", "endpoint": "gemini-3-flash-preview", "thinking": "MINIMAL", "status": "Enable"},
-    {"name": "Gemma 4", "endpoint": "gemma-4-31b-it", "thinking": "MINIMAL", "status": "Enable"},
+    {"name": "3.5 Flash-Lite", "endpoint": "gemini-3.5-flash-lite", "thinking": "MINIMAL", "status": "Enable", "order": "1"},
+    {"name": "3.5 Flash", "endpoint": "gemini-3.5-flash", "thinking": "MINIMAL", "status": "Enable", "order": "2"},
+    {"name": "3.7 Flash", "endpoint": "gemini-3.7-flash", "thinking": "LOW", "status": "Enable", "order": "3"},
+    {"name": "3.6 Flash", "endpoint": "gemini-3.6-flash", "thinking": "MINIMAL", "status": "Enable", "order": "4"},
+    {"name": "3.8 Flash", "endpoint": "gemini-3.8-flash", "thinking": "LOW", "status": "Enable", "order": "5"},
+    {"name": "4 Hydrogen", "endpoint": "gemini-4-hydrogen", "thinking": "LOW", "status": "Enable", "order": "6"},
+    {"name": "3.1 Flash-Lite", "endpoint": "gemini-3.1-flash-lite", "thinking": "MINIMAL", "status": "Enable", "order": "7"},
+    {"name": "3 Flash Preview", "endpoint": "gemini-3-flash-preview", "thinking": "MINIMAL", "status": "Enable", "order": "8"},
+    {"name": "Gemma 4", "endpoint": "gemma-4-31b-it", "thinking": "MINIMAL", "status": "Enable", "order": "9"},
 ]
 
 
@@ -97,8 +99,17 @@ def model_enabled(m):
     return str(m.get("status", "Enable")).strip().lower() not in ("disable", "disabled", "false", "no", "off", "0")
 
 
+def _model_order(m):
+    """The model's "order" number, or None when missing / not a number."""
+    try:
+        return int(str(m.get("order")).strip())
+    except (TypeError, ValueError):
+        return None
+
+
 def load_model_list():
-    """The "models" block of the config file, in file order. Created from DEFAULT_MODELS when missing."""
+    """The "models" block of the config file, sorted by each entry's "order" number (not by its place in the file).
+    Created from DEFAULT_MODELS when missing; an older list without any "order" is numbered once, in the default order."""
     try:
         with open(CFG_PATH, encoding="utf-8") as f:
             data = json.load(f)
@@ -107,22 +118,37 @@ def load_model_list():
     except (OSError, ValueError):
         data = {}
     raw = data.get("models")
+    changed = False
     if not (isinstance(raw, list) and any(isinstance(m, dict) and m.get("endpoint") for m in raw)):
         raw = [dict(m) for m in DEFAULT_MODELS]
         data["models"] = raw
+        changed = True
+    entries = [m for m in raw if isinstance(m, dict) and str(m.get("endpoint") or "").strip()]
+    if entries and all(_model_order(m) is None for m in entries):       # one-time numbering of an older list
+        default_pos = {m["endpoint"]: m["order"] for m in DEFAULT_MODELS}
+        extra = len(DEFAULT_MODELS)
+        for m in entries:
+            ep = str(m["endpoint"]).strip().replace("models/", "")
+            if ep in default_pos:
+                m["order"] = default_pos[ep]
+            else:
+                extra += 1
+                m["order"] = str(extra)
+        changed = True
+    if changed:
         try:
             with open(CFG_PATH, "w", encoding="utf-8") as f:
                 json.dump(data, f, ensure_ascii=False, indent=2)
         except OSError:
             pass
+    entries.sort(key=lambda m: (_model_order(m) is None, _model_order(m) or 0))      # stable: ties keep file order
     known = {m["endpoint"]: m["thinking"] for m in DEFAULT_MODELS}
     out = []
-    for m in raw:
-        if isinstance(m, dict) and str(m.get("endpoint") or "").strip():
-            ep = str(m["endpoint"]).strip().replace("models/", "")
-            out.append({"name": str(m.get("name") or ep), "endpoint": ep,
-                        "thinking": str(m.get("thinking") or known.get(ep) or ""),
-                        "status": m.get("status", "Enable")})
+    for m in entries:
+        ep = str(m["endpoint"]).strip().replace("models/", "")
+        out.append({"name": str(m.get("name") or ep), "endpoint": ep,
+                    "thinking": str(m.get("thinking") or known.get(ep) or ""),
+                    "status": m.get("status", "Enable"), "order": m.get("order")})
     return out
 
 
