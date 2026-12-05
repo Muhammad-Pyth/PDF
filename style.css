@@ -3856,6 +3856,11 @@ rect[data-hk-open] { cursor: pointer; pointer-events: auto; }
 .ocr-group-toggle { display: inline-flex; margin-inline-start: auto; border: 1px solid var(--border); border-radius: 6px; overflow: hidden; }
 .ocr-group-toggle button { font: inherit; font-size: 0.75rem; font-weight: 400; padding: 2px 8px; border: 0; background: transparent; color: var(--text-secondary); cursor: pointer; }
 .ocr-group-toggle button.active { background: var(--accent); color: #fff; }
+/* click a section title (المقالات / الكتب) to collapse / expand its list */
+.ocr-section-title { cursor: pointer; user-select: none; }
+.ocr-section-title > span:first-child::before { content: '▾'; display: inline-block; width: 14px; margin-inline-end: 4px; font-size: 0.75rem; color: var(--text-secondary); }
+.ocr-section.ocr-collapsed .ocr-section-title > span:first-child::before { content: '◂'; }
+#ocr-scroll:not(.ocr-filtering) .ocr-section.ocr-collapsed > :not(.ocr-section-title) { display: none; }
 .ocr-count { font-size: 0.75rem; font-weight: 400; color: var(--text-secondary); }
 .ocr-separator { height: 1px; background: var(--border); margin: 12px 8px; }
 .ocr-empty, .ocr-msg {
