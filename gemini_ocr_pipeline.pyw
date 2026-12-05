@@ -77,6 +77,79 @@ APP_DIR = os.path.dirname(os.path.abspath(__file__))
 CFG_PATH = os.path.join(APP_DIR, "ocr_pipeline_config.json")
 DEFAULT_URL = "https://generativelanguage.googleapis.com/v1beta"
 
+# The model list lives in ocr_pipeline_config.json under "models" (created from this default the first time).
+# status "Enable" = the model shows in the Model dropdown (and takes part in Rotate); "Disable" = hidden.
+# thinking = the lowest thinking level the model accepts; picking the model fills the Thinking field with it.
+DEFAULT_MODELS = [
+    {"name": "4 Hydrogen", "endpoint": "gemini-4-hydrogen", "thinking": "LOW", "status": "Enable"},
+    {"name": "3.8 Flash", "endpoint": "gemini-3.8-flash", "thinking": "LOW", "status": "Enable"},
+    {"name": "3.7 Flash", "endpoint": "gemini-3.7-flash", "thinking": "LOW", "status": "Enable"},
+    {"name": "3.6 Flash", "endpoint": "gemini-3.6-flash", "thinking": "MINIMAL", "status": "Enable"},
+    {"name": "3.5 Flash", "endpoint": "gemini-3.5-flash", "thinking": "MINIMAL", "status": "Enable"},
+    {"name": "3.5 Flash-Lite", "endpoint": "gemini-3.5-flash-lite", "thinking": "MINIMAL", "status": "Enable"},
+    {"name": "3.1 Flash-Lite", "endpoint": "gemini-3.1-flash-lite", "thinking": "MINIMAL", "status": "Enable"},
+    {"name": "3 Flash Preview", "endpoint": "gemini-3-flash-preview", "thinking": "MINIMAL", "status": "Enable"},
+    {"name": "Gemma 4", "endpoint": "gemma-4-31b-it", "thinking": "MINIMAL", "status": "Enable"},
+]
+
+
+def model_enabled(m):
+    return str(m.get("status", "Enable")).strip().lower() not in ("disable", "disabled", "false", "no", "off", "0")
+
+
+def load_model_list():
+    """The "models" block of the config file, in file order. Created from DEFAULT_MODELS when missing."""
+    try:
+        with open(CFG_PATH, encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            data = {}
+    except (OSError, ValueError):
+        data = {}
+    raw = data.get("models")
+    if not (isinstance(raw, list) and any(isinstance(m, dict) and m.get("endpoint") for m in raw)):
+        raw = [dict(m) for m in DEFAULT_MODELS]
+        data["models"] = raw
+        try:
+            with open(CFG_PATH, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+        except OSError:
+            pass
+    known = {m["endpoint"]: m["thinking"] for m in DEFAULT_MODELS}
+    out = []
+    for m in raw:
+        if isinstance(m, dict) and str(m.get("endpoint") or "").strip():
+            ep = str(m["endpoint"]).strip().replace("models/", "")
+            out.append({"name": str(m.get("name") or ep), "endpoint": ep,
+                        "thinking": str(m.get("thinking") or known.get(ep) or ""),
+                        "status": m.get("status", "Enable")})
+    return out
+
+
+class _ModelError(Exception):
+    """This model failed this request (Rotate is on): try the next model."""
+
+
+class ModelRotator:
+    """Shared by all workers: which listed model the next request uses. A failing model hands over to the next
+    one; after the last model the list starts again from the first."""
+
+    def __init__(self, models, start=None):
+        self.models = models
+        self.lock = threading.Lock()
+        self.i = next((k for k, m in enumerate(models) if m["endpoint"] == start), 0)
+
+    def current(self):
+        with self.lock:
+            return self.i, self.models[self.i]
+
+    def advance(self, i):
+        """Moves on from model i (unless another worker already did); returns the model now in use."""
+        with self.lock:
+            if self.i == i:
+                self.i = (i + 1) % len(self.models)
+            return self.models[self.i]
+
 PROMPT_REV = 3  # bump to replace a saved prompt in the config file
 VEC_CHUNK = 64   # sqlite-vec chunk_size (multiple of 8): it reserves whole chunks PER BOOK, so keep it small
 
@@ -606,6 +679,13 @@ def ensure_book(db, it, path, n):
 # ----------------------------------------------------------------------------
 # Gemini REST client
 # ----------------------------------------------------------------------------
+# first / last lines of a sub-step: shown in blue in the log window
+_MARK_RE = re.compile(
+    r"(?:\[(?:Tesseract|Embeddings)\] )?(?:Opening |Starting the |tesseract v|Run finished|Session: |"
+    r"'.*': \d+ pages, \d+ already (?:done|have boxes), \d+ to process|\d+ page\(s\) to embed|"
+    r"'.*': \d+ pages stored|done: \d+ page)")
+
+
 class FatalError(Exception):
     """Bad key / model / URL - stop the whole run."""
 
@@ -633,8 +713,15 @@ def thinking_config(cfg):
     if not v or v in ("default", "auto"):
         return None
     model = (cfg.get("model") or "").lower()
+    if model.startswith("gemma"):                 # Gemma 4: only on/off - "minimal" = off, "high" = on
+        return {"thinkingLevel": "minimal" if v in ("off", "0", "minimal", "low") else "high"}
+    if "gemini-4" in model:                       # Gemini 4: LOW is the lowest level ("minimal" / budgets are refused)
+        lv = {"off": "low", "0": "low", "minimal": "low"}.get(v, v)
+        return {"thinkingLevel": lv} if lv in ("low", "medium", "high", "xhigh") else None
     if "gemini-3" in model:                       # Gemini 3: thinkingLevel
         lv = {"off": "minimal", "0": "minimal"}.get(v, v)
+        if lv == "minimal" and any(k in model for k in ("gemini-3.8", "gemini-3.7")):
+            lv = "low"                            # these have no MINIMAL
         return {"thinkingLevel": lv} if lv in ("minimal", "low", "medium", "high") else None
     budget = {"off": 0, "minimal": 0, "low": 1024, "medium": 8192, "high": 24576}.get(v)
     if budget is None:                            # 2.5 and others: thinkingBudget
@@ -645,7 +732,46 @@ def thinking_config(cfg):
     return {"thinkingBudget": budget}
 
 
+def _bad_output(data):
+    """True when a 200 reply holds no usable answer (empty / broken JSON): a model-side problem."""
+    if (data.get("promptFeedback") or {}).get("blockReason"):
+        return False                              # blocked content belongs to the page, not the model
+    cands = data.get("candidates") or []
+    if not cands or cands[0].get("finishReason") == "RECITATION":
+        return False
+    parts = (cands[0].get("content") or {}).get("parts") or []
+    txt = "".join(p.get("text", "") for p in parts if not p.get("thought"))
+    if not txt:
+        return True
+    try:
+        json.loads(txt)
+    except ValueError:
+        return True
+    return False
+
+
 def call_gemini(cfg, img_b64, stop, log, prompt=None, schema=None):
+    """One request. With Rotate on (cfg["rotator"]) a model that fails hands the request straight to the next
+    model; when every listed model has failed on it, the page fails like any other failed page."""
+    rot = cfg.get("rotator")
+    if not rot:
+        return _call_gemini_one(cfg, img_b64, stop, log, prompt, schema)
+    last = ""
+    for _ in range(len(rot.models)):
+        i, m = rot.current()
+        c = dict(cfg, model=m["endpoint"], think=m["thinking"])
+        try:
+            data = _call_gemini_one(c, img_b64, stop, log, prompt, schema, rotate=True)
+        except _ModelError as e:
+            last = f"{m['endpoint']}: {e}"
+            log(f"{last[:160]} - switching to {rot.advance(i)['endpoint']}", "WARN")
+            continue
+        data["_model"] = m["endpoint"]
+        return data
+    raise PageError(f"every listed model failed on this page (last: {last[:200]})")
+
+
+def _call_gemini_one(cfg, img_b64, stop, log, prompt=None, schema=None, rotate=False):
     url = f"{cfg['base_url'].rstrip('/')}/models/{cfg['model']}:generateContent"
     ks = cfg.get("ks")                         # key pool (None = the single API key)
     body = {
@@ -692,10 +818,15 @@ def call_gemini(cfg, img_b64, stop, log, prompt=None, schema=None):
             last = f"network error: {e}"
         else:
             if r.status_code == 200:
-                return r.json()
+                data = r.json()
+                if rotate and _bad_output(data):
+                    raise _ModelError("200 OK but the answer was empty or not valid JSON")
+                return data
             txt = r.text
             last = f"HTTP {r.status_code}: {txt[:200]}"
             if r.status_code == 404:
+                if rotate:
+                    raise _ModelError(last)
                 raise FatalError(last)
             if ks and (r.status_code in (401, 403) or (r.status_code == 400 and "API key" in txt)):
                 if ks.retire(kidx):
@@ -705,6 +836,8 @@ def call_gemini(cfg, img_b64, stop, log, prompt=None, schema=None):
             if r.status_code in (401, 403) or (r.status_code == 400 and "API key" in txt):
                 raise FatalError(last)
             if r.status_code == 400:
+                if rotate:
+                    raise _ModelError(last)
                 raise PageError(last)
             if r.status_code == 429:
                 if ks and "PerDay" in txt:
@@ -719,12 +852,16 @@ def call_gemini(cfg, img_b64, stop, log, prompt=None, schema=None):
                     ks.rotate(kidx)
                     attempt -= 1
                     continue
+                if rotate:                            # per-minute limit of this model: next model, no waiting
+                    raise _ModelError(last)
                 spun = 0
                 m = re.search(r'"retryDelay":\s*"(\d+(?:\.\d+)?)s"', txt)
                 if m:
                     wait = min(float(m.group(1)) + 2, 300)
                 with _GATE_LOCK:
                     _GATE["until"] = max(_GATE["until"], time.time() + wait)
+        if rotate:                                    # network error / server error: next model, no retry
+            raise _ModelError(last)
         if attempt == cfg["retries"]:
             break
         log(f"{last} - retry {attempt + 1}/{cfg['retries']} in {int(wait)}s", "WARN")
@@ -780,6 +917,7 @@ def parse_response(data, toc=False):
         "tout": u.get("candidatesTokenCount"),
         "tthink": u.get("thoughtsTokenCount"),
         "raw": txt,
+        "model": data.get("_model"),
     }
 
 # ----------------------------------------------------------------------------
@@ -1099,7 +1237,7 @@ class Worker(threading.Thread):
                  ocr_model=excluded.ocr_model, tokens_in=excluded.tokens_in, tokens_out=excluded.tokens_out,
                  raw_response=excluded.raw_response, ocr_at=excluded.ocr_at""",
             (bid, pno, label, printed, parse_int(printed), text, normalize(text) if text else None,
-             status, err, r.get("finish") or finish, self.cfg["model"], r.get("tin"), r.get("tout"),
+             status, err, r.get("finish") or finish, r.get("model") or self.cfg["model"], r.get("tin"), r.get("tout"),
              None, now()))      # raw_response is no longer kept: it only duplicated text_raw + headings
 
     # -- post-processing (idempotent; runs after every book/run) ---------------
@@ -1410,7 +1548,7 @@ class SplitWorker(Worker):
                 "printed": next((p["printed"] for p in parts if p["printed"]), None),
                 "finish": "STOP",
                 "tin": total("tin"), "tout": total("tout"), "tthink": total("tthink"),
-                "raw": ""}
+                "raw": "", "model": next((p.get("model") for p in parts if p.get("model")), None)}
 
 
 # ----------------------------------------------------------------------------
@@ -2717,6 +2855,7 @@ class App:
         self.chain_files = None   # queued files for a Tesseract pass after the Gemini pass
         self.chain_embed = None   # embeddings config to run after the Gemini / Tesseract pass
         cfg = self.load_cfg()
+        self.models = load_model_list()
 
         def sv(k, d):
             return tk.StringVar(value=str(cfg.get(k, d)))
@@ -2725,6 +2864,7 @@ class App:
         self.v_remember = tk.BooleanVar(value=bool(cfg.get("api_key") or cfg.get("embed_keys")))
         self.v_url = sv("base_url", DEFAULT_URL)
         self.v_model = sv("model", "gemini-2.5-flash")
+        self.v_rotate = tk.BooleanVar(value=bool(cfg.get("rotate")))
         self.v_db = sv("db_path", os.path.join(APP_DIR, "ocr_library.db"))
         self.v_dpi = sv("dpi", 200)
         self.v_delay = sv("delay", 6)
@@ -2819,7 +2959,11 @@ class App:
         mrow = ttk.Frame(f)
         mrow.grid(row=1, column=2, sticky="w")
         ttk.Label(mrow, text="Model").pack(side="left", **pad)
-        ttk.Entry(mrow, textvariable=self.v_model, width=24).pack(side="left", **pad)
+        self.cb_model = ttk.Combobox(mrow, textvariable=self.v_model, values=self.model_choices(),
+                                     state="readonly", width=24)
+        self.cb_model.pack(side="left", **pad)
+        self.cb_model.bind("<<ComboboxSelected>>", self.on_model_pick)
+        ttk.Checkbutton(mrow, text="Rotate", variable=self.v_rotate).pack(side="left", **pad)
         ttk.Button(mrow, text="Test connection", command=self.test_conn).pack(side="left", **pad)
 
         f = ttk.LabelFrame(r, text="PDF books (queue - processed top to bottom; drop PDFs or folders here)")
@@ -2953,6 +3097,7 @@ class App:
         self.log_box = scrolledtext.ScrolledText(f, height=14, state="disabled", wrap="word", **self._txt_style)
         self.log_box.pack(fill="both", expand=True, padx=6, pady=3)
         self.log_box.tag_config("INFO", foreground="#0b5d5e")
+        self.log_box.tag_config("MARK", foreground="#1a56db")
         self.log_box.tag_config("WARN", foreground="#c2570c")
         self.log_box.tag_config("ERROR", foreground="#b3261e", background="#ffe9d6")
 
@@ -2972,12 +3117,14 @@ class App:
         w.geometry("1100x700")
         box = self.log_big = scrolledtext.ScrolledText(w, state="normal", wrap="word", **self._txt_style)
         box.pack(fill="both", expand=True)
-        for tag, kw in (("INFO", {"foreground": "#0b5d5e"}), ("WARN", {"foreground": "#c2570c"}),
+        for tag, kw in (("INFO", {"foreground": "#0b5d5e"}), ("MARK", {"foreground": "#1a56db"}),
+                        ("WARN", {"foreground": "#c2570c"}),
                         ("ERROR", {"foreground": "#b3261e", "background": "#ffe9d6"})):
             box.tag_config(tag, **kw)
         for line in self.log_box.get("1.0", "end-1c").split("\n"):
-            m = re.match(r"\[[\d:]+\] (INFO|WARN|ERROR)", line)
-            box.insert("end", line + "\n", m.group(1) if m else "INFO")
+            m = re.match(r"\[[\d:]+\] (INFO|WARN|ERROR)\s+(.*)", line)
+            tag = "MARK" if m and m.group(1) == "INFO" and _MARK_RE.match(m.group(2)) else (m.group(1) if m else "INFO")
+            box.insert("end", line + "\n", tag)
         box.see("end")
         box.config(state="disabled")
 
@@ -3015,6 +3162,21 @@ class App:
         self.add_paths([f.decode(enc, "replace") if isinstance(f, bytes) else f for f in files])
 
     # -- helpers -------------------------------------------------------------
+    def model_choices(self):
+        """Endpoints of the enabled models, in config order (a saved model that is not listed is kept at the end)."""
+        vals = [m["endpoint"] for m in self.models if model_enabled(m)]
+        cur = self.v_model.get().strip()
+        if cur and cur not in vals:
+            vals.append(cur)
+        return vals
+
+    def on_model_pick(self, _e=None):
+        """Picking a model fills the Thinking field with the lowest level that model accepts."""
+        for m in self.models:
+            if m["endpoint"] == self.v_model.get().strip():
+                self.v_think.set(m["thinking"])
+                break
+
     def load_cfg(self):
         try:
             with open(CFG_PATH, encoding="utf-8") as f:
@@ -3034,6 +3196,8 @@ class App:
                 data[k] = cfg[k]
             elif k in old:
                 data[k] = old[k]
+        data["rotate"] = bool(self.v_rotate.get())
+        data["models"] = old.get("models") or [dict(m) for m in DEFAULT_MODELS]    # the model list is never overwritten
         data["tess_after"] = bool(self.v_tafter.get())
         self.put_embed_fields(data)
         data["start"], data["end"] = self.v_start.get(), self.v_end.get()
@@ -3173,6 +3337,7 @@ class App:
                 "delay": float(self.v_delay.get()),
                 "retries": int(self.v_retries.get()),
                 "think": self.v_think.get().strip().lower(),
+                "rotate": bool(self.v_rotate.get()),
                 "img_fmt": self.v_imgfmt.get().strip().lower() or "png",
                 "workers": max(1, min(int(self.v_workers.get() or 1), 8)),
                 "max_tokens": int(self.v_maxtok.get()),
@@ -3194,17 +3359,25 @@ class App:
             if k not in pool:
                 pool.append(k)
         cfg["ks"] = _SharedKeys(pool)
+        cfg["rotator"] = None
+        if cfg["rotate"]:
+            listed = [m for m in self.models if model_enabled(m)]
+            if len(listed) >= 2:
+                cfg["rotator"] = ModelRotator(listed, cfg["model"])
+            else:
+                self.ui_log("WARN", "Rotate needs at least 2 enabled models - using the selected model only.")
         return cfg
 
     def ui_log(self, level, msg):
         self.log_box.config(state="normal")
-        self.log_box.insert("end", f"[{datetime.now():%H:%M:%S}] {level:<5} {msg}\n", level)
+        tag = "MARK" if level == "INFO" and _MARK_RE.match(msg) else level
+        self.log_box.insert("end", f"[{datetime.now():%H:%M:%S}] {level:<5} {msg}\n", tag)
         self.log_box.see("end")
         self.log_box.config(state="disabled")
         if self.log_big is not None:
             try:
                 self.log_big.config(state="normal")
-                self.log_big.insert("end", f"[{datetime.now():%H:%M:%S}] {level:<5} {msg}\n", level)
+                self.log_big.insert("end", f"[{datetime.now():%H:%M:%S}] {level:<5} {msg}\n", tag)
                 self.log_big.see("end")
                 self.log_big.config(state="disabled")
             except tk.TclError:
