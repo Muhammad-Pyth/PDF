@@ -435,6 +435,8 @@ _UI_STATE_DEFAULTS = {
     'last_focused_book_main': None,
     'last_focused_book_cat': None,
     'sidebar_width': None,
+    'pdf_pane_width': None,             # text+PDF split view: width of the PDF pane (e.g. '480px')
+    'scanned_text_panel_width': None,   # scanned reader: width of the OCR text panel next to the page image (e.g. '340px')
     'cat_curtain_width': None,
     'cat_curtain_open': False,
     'ocr_curtain_width': None,          # OCR curtain (المقالات والكتب الممسوحة): own width, like cat_curtain_width
