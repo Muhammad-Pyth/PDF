@@ -798,6 +798,7 @@ function setupPdfToggle() {
             PdfPane.unload();
             pdfLastKnownPage = null;
         }
+        scheduleTabsSave();   // remember open/closed across restarts
     });
 
     // Scroll-sync: whenever the top-of-viewport slide changes, jump the
@@ -826,6 +827,7 @@ function syncPdfToSlide(slideNumber, force) {
             if (data.status !== 'ok' || data.page === null) return;
             if (!force && data.page === pdfLastKnownPage) return;
             pdfLastKnownPage = data.page;
+            scheduleTabsSave();
             if (!PdfPane.isLoaded()) {
                 PdfPane.load(currentBookId, data.page).catch(function(err) {
                     console.error('PDF load failed:', err);
@@ -846,7 +848,7 @@ function syncPdfToSlide(slideNumber, force) {
 // -- see loadRestoredTabContent's own comment for why that path fetches
 // link status separately without touching this function or any visible
 // DOM.
-function refreshPdfLinkStatus(bookId) {
+function refreshPdfLinkStatus(bookId, restoring) {
     var btn = document.getElementById('btn-pdf-toggle');
     if (!btn) return;
 
@@ -859,7 +861,21 @@ function refreshPdfLinkStatus(bookId) {
             btn.title = pdfLinked ? 'عرض/إخفاء النسخة المصورة (PDF)' : 'غير متاح: لا توجد نسخة PDF مرتبطة بهذا الكتاب';
 
             if (pdfPaneActive) {
-                if (pdfLinked) {
+                if (pdfLinked && restoring) {
+                    // App start: show the split view again (pane, divider, button) and reload the PDF at the saved page.
+                    var savedPage = pdfLastKnownPage;
+                    btn.classList.add('active-toggle');
+                    document.getElementById('pdf-pane').classList.remove('hidden');
+                    var restSplitter = document.getElementById('pdf-layout-splitter');
+                    if (restSplitter) restSplitter.classList.remove('hidden');
+                    PdfPane.unload();
+                    if (savedPage) {
+                        PdfPane.load(bookId, savedPage).catch(function(err) { console.error('PDF restore failed:', err); });
+                    } else {
+                        var restTab = getActiveTab();
+                        if (restTab && restTab.scrollPos) syncPdfToSlide(restTab.scrollPos.slideNumber, true);
+                    }
+                } else if (pdfLinked) {
                     // Unload first: PdfPane may already hold the PREVIOUS
                     // book's PDF document loaded (isLoaded() only checks
                     // "is *some* PDF loaded", not "is it THIS book's PDF"),
@@ -1147,7 +1163,7 @@ function loadRestoredTabContent(tab, tabIndex) {
         // and gates its work on `bookId === currentBookId` (i.e. "is this
         // still the active tab by the time the fetch resolves") -- both
         // assumptions are only valid when this tab IS the active one.
-        refreshPdfLinkStatus(bookId);
+        refreshPdfLinkStatus(bookId, true);
     } else {
         // Background/lazy tab: fetch link status WITHOUT touching any
         // visible DOM (this tab isn't shown yet) -- just record it on
