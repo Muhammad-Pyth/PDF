@@ -576,6 +576,10 @@
                                 <input type="text" inputmode="numeric" id="scanned-jump-input" placeholder="رقم الصفحة" autocomplete="off">
                                 <button id="scanned-jump-btn" type="button">اذهب</button>
                             </span>
+                            <span class="scanned-tool-group scanned-step">
+                                <button id="scanned-next-btn" type="button" title="الصفحة التالية" aria-label="الصفحة التالية"><svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><polyline points="6 13 12 19 18 13"/></svg></button>
+                                <button id="scanned-prev-btn" type="button" title="الصفحة السابقة" aria-label="الصفحة السابقة"><svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="6 11 12 5 18 11"/></svg></button>
+                            </span>
                             <span id="scanned-flash" class="scanned-flash hidden" role="status"></span>
                             <span class="scanned-tool-group scanned-zoom">
                                 <button id="scanned-zoom-out" type="button" title="تصغير">&minus;</button>
@@ -590,6 +594,7 @@
                         </div>
                         <div id="scanned-body">
                             <div id="scanned-viewer" tabindex="0"></div>
+                            <div id="scanned-splitter" title="اسحب لتغيير عرض النص المستخرج"></div>
                             <aside id="scanned-text-panel" class="hidden">
                                 <div id="scanned-text-notice" class="scanned-text-notice">نص مستخرج آلياً من الصورة (OCR) وقد يحتوي على أخطاء؛ المرجع هو الصفحة المصورة.</div>
                                 <div id="scanned-text-head" class="scanned-text-head"></div>
