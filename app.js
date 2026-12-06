@@ -5026,7 +5026,7 @@ function setupSidebarCollapse() {
     // #main-layout-relative coordinates by subtracting parentRect's own
     // top/right first.
     function alignWithCatToggle() {
-        if (!catToggleIcon) return;
+        if (!catToggleIcon || sidebar.classList.contains('collapsed')) return;   // a folded sidebar has no real measurements
         var catRect = catToggleIcon.getBoundingClientRect();
         var parentRect = btn.offsetParent
             ? btn.offsetParent.getBoundingClientRect()
@@ -5043,16 +5043,14 @@ function setupSidebarCollapse() {
         // once, costs no extra header height, and still reads as
         // "aligned with the categories toggle."
         btn.style.top = (catRect.top - parentRect.top) + 'px';
-        // Same right-offset math as before (mirrors #btn-cat-toggle's
-        // own distance from #sidebar's right edge), shifted left by this
-        // button's own width plus a small gap so it lands immediately
-        // beside #btn-cat-toggle instead of on top of it.
+        // Order from the right: fold/unfold button first, then the categories button (pushed left by
+        // .sidebar-header's start padding), then the scanned-books button.
         var sameGap = parseFloat(getComputedStyle(catToggleIcon).marginBottom) || 6;
-        btn.style.right = (parentRect.right - catRect.right + catRect.width + sameGap) + 'px';
-        // The OCR curtain's trigger continues the same row: just left of this button.
+        var catRight = parentRect.right - catRect.right;
+        btn.style.right = (catRight - btn.offsetWidth - sameGap) + 'px';
         if (ocrToggleIcon) {
             ocrToggleIcon.style.top = btn.style.top;
-            ocrToggleIcon.style.right = (parseFloat(btn.style.right) + btn.offsetWidth + sameGap) + 'px';
+            ocrToggleIcon.style.right = (catRight + catRect.width + sameGap) + 'px';
         }
     }
     alignWithCatToggle();
@@ -5064,11 +5062,13 @@ function setupSidebarCollapse() {
     var collapsed = uiStateGet(UI_STATE_SIDEBAR_COLLAPSED_KEY, false) === true;
     sidebar.classList.toggle('collapsed', collapsed);
     btn.classList.toggle('open', collapsed);
+    document.body.classList.toggle('sidebar-collapsed', collapsed);
     if (layoutSplitter) layoutSplitter.classList.toggle('hidden', collapsed);
 
     btn.addEventListener('click', function() {
         collapsed = !collapsed;
         sidebar.classList.toggle('collapsed', collapsed);
+        document.body.classList.toggle('sidebar-collapsed', collapsed);
         btn.classList.toggle('open', collapsed);
         if (layoutSplitter) layoutSplitter.classList.toggle('hidden', collapsed);
         uiStateSet(UI_STATE_SIDEBAR_COLLAPSED_KEY, collapsed);
@@ -5158,6 +5158,47 @@ function setupPdfSplitter() {
     }
     pdfSplitter.addEventListener('pointerup', endDrag);
     pdfSplitter.addEventListener('pointercancel', endDrag);
+}
+
+// Draggable divider between the scanned page image and its OCR text. Same idea as setupPdfSplitter();
+// the width is remembered across sessions.
+var UI_STATE_SCANNED_TEXT_WIDTH_KEY = 'scanned_text_panel_width';
+function setupScannedSplitter() {
+    var splitter = document.getElementById('scanned-splitter');
+    var panel = document.getElementById('scanned-text-panel');
+    var body = document.getElementById('scanned-body');
+    if (!splitter || !panel || !body) return;
+
+    var saved = uiStateGet(UI_STATE_SCANNED_TEXT_WIDTH_KEY, null);
+    if (saved) panel.style.width = saved;
+
+    var dragging = false, startX = 0, startWidth = 0;
+    splitter.addEventListener('pointerdown', function(e) {
+        dragging = true;
+        startX = e.clientX;
+        startWidth = panel.getBoundingClientRect().width;
+        splitter.classList.add('dragging');
+        document.body.style.userSelect = 'none';
+        if (splitter.setPointerCapture) {
+            try { splitter.setPointerCapture(e.pointerId); } catch (e2) {}
+        }
+    });
+    splitter.addEventListener('pointermove', function(e) {
+        if (!dragging) return;
+        // The text panel is left of the splitter: dragging right widens it.
+        var maxWidth = Math.max(240, body.clientWidth - 300);
+        var w = Math.max(200, Math.min(maxWidth, startWidth + (e.clientX - startX)));
+        panel.style.width = w + 'px';
+    });
+    function endDrag() {
+        if (!dragging) return;
+        dragging = false;
+        splitter.classList.remove('dragging');
+        document.body.style.userSelect = '';
+        uiStateSet(UI_STATE_SCANNED_TEXT_WIDTH_KEY, panel.style.width);
+    }
+    splitter.addEventListener('pointerup', endDrag);
+    splitter.addEventListener('pointercancel', endDrag);
 }
 
 // ── Categories curtain (التصنيفات) ──
@@ -5992,7 +6033,17 @@ function setupScannedReader() {
     // Scrolling inside the page is saved too (debounced), so the exact spot survives tab switches and reopening the app.
     scannedEls.viewer.addEventListener('scroll', function() { if (scannedViewShown) scheduleTabsSave(); }, { passive: true });
 
+    setupScannedSplitter();
     scannedEls.jumpBtn.addEventListener('click', scannedDoJump);
+    // Previous / next page arrows
+    function scannedStep(delta) {
+        if (!ScannedPane.isLoaded()) return;
+        var n = (ScannedPane.getCurrentPage() || 1) + delta;
+        if (n < 1 || n > ScannedPane.getPageCount()) return;
+        ScannedPane.goToPage(n);
+    }
+    document.getElementById('scanned-next-btn').addEventListener('click', function() { scannedStep(1); });
+    document.getElementById('scanned-prev-btn').addEventListener('click', function() { scannedStep(-1); });
     scannedEls.jumpInput.addEventListener('keydown', function(e) { if (e.key === 'Enter') scannedDoJump(); });
     scannedEls.zoomOut.addEventListener('click', function() { scannedUserZoomUntil = Date.now() + 500; ScannedPane.zoomBy(1 / 1.2); });
     scannedEls.zoomIn.addEventListener('click', function() { scannedUserZoomUntil = Date.now() + 500; ScannedPane.zoomBy(1.2); });
