@@ -557,6 +557,8 @@ html, body {
        app.js, now anchored directly to #btn-cat-toggle's own rect), so
        there's no extra headroom to reserve here beyond normal padding. */
     padding: 10px 20px;
+    /* leave the right-most spot (28px button + 6px gap) for #btn-sidebar-collapse, so it is the first button */
+    padding-inline-start: 54px;
     background: var(--bg-secondary);
     border-bottom: 1px solid var(--border);
 }
@@ -4010,7 +4012,9 @@ rect[data-hk-open] { cursor: pointer; pointer-events: auto; }
 .scanned-page-label {
     font-weight: bold;
     color: var(--text-primary);
-    min-width: 8em;
+    width: 17em;               /* fixed, so a longer/shorter label never shifts the buttons beside it */
+    overflow: hidden;
+    text-overflow: ellipsis;
     white-space: nowrap;
 }
 .scanned-tool-group {
@@ -4108,13 +4112,38 @@ rect[data-hk-open] { cursor: pointer; pointer-events: auto; }
 #scanned-text-panel {
     flex: 0 0 auto;
     width: 340px;
-    max-width: 45%;
+    max-width: none;           /* width is user-draggable (#scanned-splitter) and clamped in app.js */
+    padding-left: 60px;        /* keep the text clear of the fixed left rail (mailbox/chat icons) */
     display: flex;
     flex-direction: column;
     border-right: 1px solid var(--border);   /* its edge facing the viewer (viewer is on its right in RTL) */
     background: var(--bg-reader);
 }
 #scanned-text-panel.hidden { display: none; }
+
+/* Draggable divider between the page image and the OCR text (same look as #pdf-layout-splitter). */
+#scanned-splitter {
+    flex: 0 0 6px;
+    width: 6px;
+    cursor: col-resize;
+    background: var(--border);
+    position: relative;
+    z-index: 10;
+}
+#scanned-splitter::after { content: ''; position: absolute; top: 0; bottom: 0; right: -3px; left: -3px; }
+#scanned-splitter:hover,
+#scanned-splitter.dragging { background: var(--accent); }
+#scanned-body:has(#scanned-text-panel.hidden) #scanned-splitter { display: none; }
+
+/* Previous / next page arrows */
+.scanned-step { display: inline-flex; gap: 4px; }
+.scanned-step button { padding: 3px 14px; }   /* same text-line height as its neighbours, so same button height */
+.scanned-step svg { width: 1.2em; height: 1.2em; vertical-align: middle; stroke: currentColor; stroke-width: 3.2; stroke-linecap: round; stroke-linejoin: round; fill: none; }
+
+/* Sidebar folded away: the fold/unfold button then floats over the reader's top-right corner,
+   so leave room for it ahead of the page label, and hide the scanned-books button with it. */
+body.sidebar-collapsed #scanned-toolbar { padding-inline-start: 64px; }
+body.sidebar-collapsed #btn-ocr-toggle { visibility: hidden; }
 .scanned-text-notice {
     flex: 0 0 auto;
     padding: 6px 12px;
