@@ -1,0 +1,143 @@
+/* side-drawers.css — the left-edge icon rail and the Mailbox / Chat drawers.
+   Uses the app's existing CSS variables only. Icons are inline stroke-only
+   SVGs (same technique as #btn-cat-toggle's .cat-toggle-svg), so they render
+   identically everywhere — no emoji or font glyphs. */
+
+/* ── Icon rail ─────────────────────────────────────────────────────────── */
+#side-rail {
+    position: fixed;
+    top: 70px;                 /* just under #top-bar (56px) */
+    left: 14px;                /* inside the reader's 60px left padding, clear of the scrollbar */
+    z-index: 1450;             /* above the reader, below drawers / overlays / modals */
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+}
+
+/* #tab-strip only exists once a 2nd tab is open: step below it so the rail never covers a tab. */
+body:has(#tab-strip:not(.hidden)) #side-rail { top: 108px; }
+
+/* Linked-PDF split view takes the left edge: no rail while it is open. */
+body:has(#pdf-pane:not(.hidden)) #side-rail { display: none; }
+
+.rail-btn {
+    position: relative;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 38px;
+    height: 38px;
+    padding: 0;
+    background: var(--bg-reader);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    color: var(--accent);
+    cursor: pointer;
+    box-shadow: 0 1px 4px var(--shadow);
+    transition: background 0.15s, border-color 0.15s, color 0.15s;
+}
+.rail-btn:hover { background: var(--bg-sidebar); border-color: var(--accent); }
+.rail-btn.on { background: var(--accent); border-color: var(--accent); color: var(--bg-reader); }
+.rail-btn:focus-visible, .sd-close:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+.rail-svg {
+    stroke: currentColor;
+    stroke-width: 2;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+    fill: none;
+    display: block;
+}
+
+.rail-badge {
+    position: absolute;
+    top: -7px;
+    right: -7px;
+    min-width: 18px;
+    height: 18px;
+    padding: 0 5px;
+    border-radius: 9px;
+    background: #c0392b;
+    color: #fff;
+    font-size: 11px;
+    font-weight: 700;
+    line-height: 18px;
+    text-align: center;
+    pointer-events: none;
+}
+.rail-badge[hidden] { display: none; }
+
+/* ── Drawers ───────────────────────────────────────────────────────────── */
+.side-drawer {
+    position: fixed;
+    top: 56px;
+    left: 0;
+    bottom: 0;
+    z-index: 1500;             /* same layer as #ai-panel; only one of them is ever open */
+    display: flex;
+    flex-direction: column;
+    max-width: calc(100vw - 40px);
+    background: var(--bg-sidebar);
+    border-right: 2px solid var(--border);
+    box-shadow: 4px 0 16px var(--shadow);
+    transition: transform 0.25s ease;
+}
+.side-drawer.sd-closed {
+    transform: translateX(-102%);
+    visibility: hidden;        /* not focusable / not clickable while closed */
+    transition: transform 0.25s ease, visibility 0s linear 0.25s;
+}
+
+.sd-header {
+    flex: 0 0 auto;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 10px 14px;
+    background: var(--bg-secondary);
+    border-bottom: 1px solid var(--border);
+}
+.sd-title { font-weight: 700; font-size: 1.05rem; color: var(--accent); }   /* same tint as .panel-header h3 / .cat-curtain-header h3 */
+.sd-close {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 30px;
+    height: 30px;
+    padding: 0;
+    background: none;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    color: var(--accent);
+    cursor: pointer;
+}
+.sd-close:hover { background: var(--bg-reader); }
+.sd-close svg { stroke: currentColor; stroke-width: 2; stroke-linecap: round; fill: none; display: block; }
+
+.sd-body { position: relative; flex: 1 1 auto; min-height: 0; }
+.sd-body > .mbx, .sd-body > .cht, .sd-body > .pdr { position: absolute; inset: 0; height: auto; min-height: 0; }
+.sd-body > .sd-fail { padding: 20px; color: var(--text-secondary); }
+
+/* drag handle on the drawer's inner edge */
+.sd-resize { position: absolute; top: 0; bottom: 0; right: 0; width: 8px; cursor: col-resize; z-index: 2; touch-action: none; }   /* fully inside the drawer: the Ask source overlay (z-index 1600) sits flush against its edge and must never cover the handle */
+.sd-resize::after {
+    content: '';
+    position: absolute;
+    top: 50%;
+    left: 2px;
+    width: 4px;
+    height: 44px;
+    margin-top: -22px;
+    border-radius: 2px;
+    background: var(--accent);
+    opacity: 0;
+    transition: opacity 0.15s;
+}
+.side-drawer:hover .sd-resize::after, .sd-resize.dragging::after { opacity: 0.55; }
+body.sd-resizing { cursor: col-resize; user-select: none; }
+body.sd-resizing iframe { pointer-events: none; }   /* a message frame must not swallow the drag */
+
+@media (prefers-reduced-motion: reduce) {
+    .side-drawer, .side-drawer.sd-closed { transition: none; }
+}
