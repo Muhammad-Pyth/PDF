@@ -12,6 +12,7 @@ Headless (uses the saved settings in ocr_pipeline_config.json):
           python gemini_ocr_pipeline.py --embed [--rebuild]     embeddings run (resumable)
           python gemini_ocr_pipeline.py --slim [file.db]        one-time shrink of an existing database
           python gemini_ocr_pipeline.py --renormalize file.db
+          python gemini_ocr_pipeline.py --status [file.db]      full OCR / Tesseract / Embed status of every book
 
 Design notes
 - The raw OCR text is an index layer only; the PDF page stays the authority.
@@ -838,11 +839,20 @@ def _call_gemini_one(cfg, img_b64, stop, log, prompt=None, schema=None, rotate=F
                 break
             if stop.wait(min(gap, 5)):
                 raise InterruptedError()
+        t0 = time.time()
+        tmo = float(cfg.get("timeout") or 90) * (2 if (prompt or schema) else 1)   # TOC / index / slices answer longer
         try:
-            r = requests.post(url, headers=headers, json=body, timeout=180)
+            r = requests.post(url, headers=headers, json=body, timeout=(60, tmo))   # 60 = connect AND image upload per send
         except requests.RequestException as e:
-            last = f"network error: {e}"
+            last = f"network error after {int(time.time() - t0)}s: {e}"
+            wait = min(wait, 5 * 2 ** attempt)        # transient: retry soon (the next key in turn takes it)
+            if ks:
+                ks.penalize(kidx, 120)
         else:
+            if time.time() - t0 > 45:
+                log(f"slow reply: {int(time.time() - t0)}s (key #{kidx + 1})", "WARN")
+            if ks and time.time() - t0 > 30:
+                ks.penalize(kidx, 300)
             if r.status_code == 200:
                 data = r.json()
                 if rotate and _bad_output(data):
@@ -850,6 +860,8 @@ def _call_gemini_one(cfg, img_b64, stop, log, prompt=None, schema=None, rotate=F
                 return data
             txt = r.text
             last = f"HTTP {r.status_code}: {txt[:200]}"
+            if r.status_code >= 500:                      # overloaded / unavailable: retry soon, not after minutes
+                wait = min(wait, 10 * 2 ** attempt)
             if r.status_code == 404:
                 if rotate:
                     raise _ModelError(last)
@@ -875,7 +887,9 @@ def _call_gemini_one(cfg, img_b64, stop, log, prompt=None, schema=None, rotate=F
                     raise QuotaExhausted(last)
                 if ks and spun < ks.live() - 1:      # per-minute limit: try the next key before waiting
                     spun += 1
-                    ks.rotate(kidx)
+                    if spun == 1:
+                        log(f"key #{kidx + 1} of {len(ks.keys)} rate-limited (per minute): trying the other keys", "WARN")
+                    ks.rotate(kidx, _retry_delay(txt, 20.0))
                     attempt -= 1
                     continue
                 if rotate:                            # per-minute limit of this model: next model, no waiting
@@ -885,7 +899,10 @@ def _call_gemini_one(cfg, img_b64, stop, log, prompt=None, schema=None, rotate=F
                 if m:
                     wait = min(float(m.group(1)) + 2, 300)
                 with _GATE_LOCK:
+                    announce = time.time() + wait > _GATE["until"] + 1
                     _GATE["until"] = max(_GATE["until"], time.time() + wait)
+                if announce:
+                    log(f"rate limit (HTTP 429) on every key tried: all workers pause for {int(wait)}s", "WARN")
         if rotate:                                    # network error / server error: next model, no retry
             raise _ModelError(last)
         if attempt == cfg["retries"]:
@@ -1198,9 +1215,10 @@ class Worker(threading.Thread):
         """Body pages through a bounded thread pool. Rendering and every DB write stay on this
         thread; pool threads only do the HTTP call. workers=1 behaves like the old sequential loop."""
         c = self.cfg
-        workers = max(1, min(int(c.get("workers") or 1), 8))
+        workers = max(1, int(c.get("workers") or 1))
         total, finished = len(todo), 0
         pending = {}                      # future -> (pno, label)
+        born = {}                         # future -> time the request was sent
         it_ = iter(todo)
         ex = concurrent.futures.ThreadPoolExecutor(max_workers=workers)
         try:
@@ -1222,15 +1240,23 @@ class Worker(threading.Thread):
                         finished += 1
                         continue
                     self.requests += 1
-                    pending[ex.submit(self.fetch_page, img)] = (pno, label)
+                    fut = ex.submit(self.fetch_page, img)
+                    pending[fut] = (pno, label)
+                    born[fut] = time.time()
                     if self.stop.wait(c["delay"]):
                         exhausted = True
                         break
                 if not pending:
                     break
                 done, _ = concurrent.futures.wait(
-                    list(pending), return_when=concurrent.futures.FIRST_COMPLETED)
+                    list(pending), timeout=30, return_when=concurrent.futures.FIRST_COMPLETED)
+                if not done:                  # nothing came back for 30 s: say so instead of staying silent
+                    oldest = max(time.time() - born[f] for f in pending)
+                    self.log(f"still waiting for {len(pending)} reply(ies); the oldest request is "
+                             f"{int(oldest)}s old", "WARN")
+                    continue
                 for fut in done:
+                    born.pop(fut, None)
                     pno, label = pending.pop(fut)
                     try:
                         res = fut.result()
@@ -1907,16 +1933,69 @@ class _Keys:
 
 
 class _SharedKeys(_Keys):
-    """Key pool shared by the OCR workers (threads). A key refused or out of daily quota is retired for the run."""
+    """Key pool shared by the worker threads. take() hands the live keys out in turn, so concurrent requests are
+    spread over all of them. A key that is retired (refused / out of daily quota) or parked (per-minute limit)
+    is skipped: the request simply goes to the next usable key."""
 
-    def __init__(self, keys):
+    def __init__(self, keys, spread=True):
         super().__init__(keys)
+        self.spread = spread              # True: requests are handed the keys in turn; False: one key until it fails
         self.lock = threading.Lock()
+        self.cool = {}                    # key index -> time until which the key is parked (or busy)
 
     def take(self):
+        """OCR: -> (key, index) of a usable key. Spread mode: the next one in turn. Sticky mode: the current one,
+        and the next only once it is retired or parked. If every live key is parked, the one that frees up first.
+        Several requests may share a key. Raises _AllKeysExhausted when every key is retired."""
         with self.lock:
-            key = self.current()              # raises _AllKeysExhausted when every key is retired
-            return key, self.i
+            n, t, free, soonest = len(self.keys), time.time(), None, None
+            for step in range(n):
+                j = (self.i + step) % n
+                if j in self.dead:
+                    continue
+                until = self.cool.get(j, 0.0)
+                if until <= t:
+                    free = j
+                    break
+                if soonest is None or until < self.cool.get(soonest, 0.0):
+                    soonest = j
+            j = free if free is not None else soonest
+            if j is None:
+                raise _AllKeysExhausted()
+            self.i = (j + 1) % n if self.spread else j
+            return self.keys[j], j
+
+    def penalize(self, idx, secs):
+        """Spread mode only: a key that answered slowly or not at all sits out for `secs` seconds."""
+        if self.spread:
+            with self.lock:
+                self.cool[idx] = max(self.cool.get(idx, 0.0), time.time() + secs)
+
+    def take_free(self):
+        """Embeddings: one request per key at a time. -> (key, index, 0) for a live key that is neither parked nor
+        serving a request (it is marked busy until release()); else (None, None, seconds to wait).
+        Raises _AllKeysExhausted when every key is retired."""
+        with self.lock:
+            n, t, soonest = len(self.keys), time.time(), None
+            for step in range(n):
+                j = (self.i + step) % n
+                if j in self.dead:
+                    continue
+                until = self.cool.get(j, 0.0)
+                if until <= t:
+                    self.i = (j + 1) % n
+                    self.cool[j] = t + 86400.0
+                    return self.keys[j], j, 0.0
+                soonest = until if soonest is None else min(soonest, until)
+            if soonest is None:
+                raise _AllKeysExhausted()
+            return None, None, max(min(soonest - t, 2.0), 0.05)
+
+    def release(self, idx, pause):
+        """The request on this key is over: it is free again after `pause` seconds."""
+        with self.lock:
+            if idx not in self.dead:
+                self.cool[idx] = time.time() + max(pause, 0.0)
 
     def live(self):
         with self.lock:
@@ -1925,19 +2004,21 @@ class _SharedKeys(_Keys):
     def retire(self, idx):
         """True only for the first worker to report this key (the others just pick up the next one)."""
         with self.lock:
-            if idx == self.i and idx not in self.dead:
-                self.exhaust()
-                return True
-            return False
+            if idx in self.dead:
+                return False
+            self.dead.add(idx)
+            return True
 
-    def rotate(self, idx):
-        """Per-minute limit: move to the next live key without retiring this one."""
+    def rotate(self, idx, secs=20.0):
+        """Per-minute limit: park this key for `secs` seconds; requests go to the other keys meanwhile."""
         with self.lock:
-            if idx == self.i:
-                for _ in range(len(self.keys)):
-                    self.i = (self.i + 1) % len(self.keys)
-                    if self.i not in self.dead:
-                        break
+            self.cool[idx] = time.time() + secs
+
+
+def _retry_delay(txt, default):
+    """Seconds Google asks us to wait (retryDelay in a 429 body), capped at 60; `default` when it gives none."""
+    m = re.search(r'"retryDelay":\s*"(\d+(?:\.\d+)?)s"', txt)
+    return min(float(m.group(1)) + 1, 60.0) if m else default
 
 
 class EmbedWorker(threading.Thread):
@@ -1959,30 +2040,49 @@ class EmbedWorker(threading.Thread):
             except sqlite3.Error:
                 pass
 
-    def embed_rotating(self, texts, ks):
-        """Vectors aligned with texts (None for an item Google refuses). Rotates keys on quota/auth errors."""
-        tries = 0
+    def ulog(self, msg, level="INFO"):
+        """Log from a pool thread: queue only (the DB connection belongs to the main embeddings thread)."""
+        self.q.put(("log", level, "[Embeddings] " + msg))
+
+    def embed_batch_task(self, texts, ks, pause):
+        """One batch on whichever key is usable and free (runs in a pool thread; one request per key at a time).
+        A key that is refused or out of daily quota is retired; one over its per-minute quota is parked for a
+        minute; either way the batch goes on to the next usable key. Vectors aligned with texts (None = refused)."""
+        tries = parked = 0
         while True:
             if self.stop.is_set():
                 raise InterruptedError()
-            key = ks.current()
-            idx = ks.i
+            key, idx, wait = ks.take_free()              # raises _AllKeysExhausted when every key is retired
+            if key is None:
+                if self.stop.wait(wait):
+                    raise InterruptedError()
+                continue
             vecs, kind, detail = embed_batch(self.cfg, texts, key)
             if kind is None:
+                ks.release(idx, pause)
                 return vecs
+            tag = f"key #{idx + 1} of {len(ks.keys)}"
+            if kind == "quota" and not re.search(r"per ?day", detail, re.I):
+                parked += 1
+                if parked <= 5:
+                    ks.rotate(idx, 65.0)
+                    self.ulog(f"{tag} over its per-minute quota: parked for 65 s, using the next key", "WARN")
+                    continue
             if kind in ("quota", "auth"):
-                ks.exhaust()
-                self.log(f"key #{idx + 1} of {len(ks.keys)} unavailable ({kind}): {detail[:120]}", "WARN")
+                if ks.retire(idx):
+                    self.ulog(f"{tag} unavailable ({kind}): {detail[:120]}", "WARN")
                 continue
+            ks.release(idx, 0.0)
             if kind == "rejected":
                 if len(texts) == 1:
                     return [None]
                 mid = len(texts) // 2
-                return self.embed_rotating(texts[:mid], ks) + self.embed_rotating(texts[mid:], ks)
+                return self.embed_batch_task(texts[:mid], ks, pause) + self.embed_batch_task(texts[mid:], ks, pause)
             tries += 1
             if tries >= 3:
                 raise _EmbedFatal(detail)
-            self.stop.wait(1.5 * tries)
+            if self.stop.wait(1.5 * tries):
+                raise InterruptedError()
 
     def run(self):
         try:
@@ -2026,39 +2126,53 @@ class EmbedWorker(threading.Thread):
                 if have.get(r["id"]) != h:
                     todo.append((r, h))
             self.log(f"{len(todo)} page(s) to embed, {len(rows) - len(todo)} already up to date; model {model}, "
-                     f"batches of {c['embed_batch']}, {c['embed_sleep']:g}s pause, {len(c['embed_keys'])} key(s).")
+                     f"batches of {c['embed_batch']}, {c['embed_sleep']:g}s pause per key, {len(c['embed_keys'])} key(s), "
+                     f"{max(1, int(c.get('embed_workers') or 1))} worker(s).")
             if not todo:
                 return
-            ks, i, skipped = _Keys(c["embed_keys"]), 0, 0
-            while i < len(todo):
-                if self.stop.is_set():
-                    raise InterruptedError()
-                batch = todo[i:i + c["embed_batch"]]
-                vecs = self.embed_rotating([embed_input(r, c["embed_max_chars"]) for r, _h in batch], ks)
-                good = [(r, h, v) for (r, h), v in zip(batch, vecs) if v]
-                if good:
-                    ensure_vec_table(self.db, len(good[0][2]), model)
-                    stamp = now()
-                    for r, h, v in good:
-                        blob = sqlite_vec.serialize_float32(v)
-                        self.db.execute("INSERT OR REPLACE INTO page_embeddings"
-                                        "(page_id,book_id,model,dim,text_hash,embedded_at) VALUES(?,?,?,?,?,?)",
-                                        (r["id"], r["book_id"], model, len(v), h, stamp))
-                        self.db.execute("DELETE FROM vec_pages WHERE rowid=?", (r["id"],))
-                        self.db.execute("INSERT INTO vec_pages(rowid, embedding, book_id) VALUES(?,?,?)",
-                                        (r["id"], blob, r["book_id"]))
-                        try:
-                            self.db.execute("DELETE FROM vec_pages_bin WHERE rowid=?", (r["id"],))
-                            self.db.execute("INSERT INTO vec_pages_bin(rowid, embedding, book_id) "
-                                            "VALUES(?, vec_quantize_binary(?), ?)", (r["id"], blob, r["book_id"]))
-                        except sqlite3.OperationalError:
-                            pass                        # no binary index (dimension not a multiple of 8)
-                    self.db.commit()
-                i += len(batch)
-                skipped += len(batch) - len(good)
-                self.q.put(("progress", i, len(todo), "Embeddings" + (f" (skipped {skipped})" if skipped else "")))
-                if i < len(todo) and self.stop.wait(c["embed_sleep"]):
-                    raise InterruptedError()
+            workers = max(1, int(c.get("embed_workers") or 1))
+            ks, i, nxt, skipped = _SharedKeys(c["embed_keys"]), 0, 0, 0
+            pending = {}                                  # future -> its batch
+            ex = concurrent.futures.ThreadPoolExecutor(max_workers=workers)
+            try:
+                while nxt < len(todo) or pending:
+                    while nxt < len(todo) and len(pending) < workers:
+                        if self.stop.is_set():
+                            raise InterruptedError()
+                        batch = todo[nxt:nxt + c["embed_batch"]]
+                        nxt += len(batch)
+                        texts = [embed_input(r, c["embed_max_chars"]) for r, _h in batch]
+                        pending[ex.submit(self.embed_batch_task, texts, ks, c["embed_sleep"])] = batch
+                    done, _ = concurrent.futures.wait(list(pending), return_when=concurrent.futures.FIRST_COMPLETED)
+                    for fut in done:                      # every DB write stays on this thread
+                        batch = pending.pop(fut)
+                        vecs = fut.result()
+                        good = [(r, h, v) for (r, h), v in zip(batch, vecs) if v]
+                        if good:
+                            ensure_vec_table(self.db, len(good[0][2]), model)
+                            stamp = now()
+                            for r, h, v in good:
+                                blob = sqlite_vec.serialize_float32(v)
+                                self.db.execute("INSERT OR REPLACE INTO page_embeddings"
+                                                "(page_id,book_id,model,dim,text_hash,embedded_at) VALUES(?,?,?,?,?,?)",
+                                                (r["id"], r["book_id"], model, len(v), h, stamp))
+                                self.db.execute("DELETE FROM vec_pages WHERE rowid=?", (r["id"],))
+                                self.db.execute("INSERT INTO vec_pages(rowid, embedding, book_id) VALUES(?,?,?)",
+                                                (r["id"], blob, r["book_id"]))
+                                try:
+                                    self.db.execute("DELETE FROM vec_pages_bin WHERE rowid=?", (r["id"],))
+                                    self.db.execute("INSERT INTO vec_pages_bin(rowid, embedding, book_id) "
+                                                    "VALUES(?, vec_quantize_binary(?), ?)", (r["id"], blob, r["book_id"]))
+                                except sqlite3.OperationalError:
+                                    pass                    # no binary index (dimension not a multiple of 8)
+                            self.db.commit()
+                        i += len(batch)
+                        skipped += len(batch) - len(good)
+                        self.q.put(("progress", i, len(todo), "Embeddings" + (f" (skipped {skipped})" if skipped else "")))
+            finally:
+                for f in pending:
+                    f.cancel()
+                ex.shutdown(wait=True)
             self.log(f"done: {len(todo) - skipped} page(s) embedded" +
                      (f", {skipped} refused by the API" if skipped else "") + ".")
         except InterruptedError:
@@ -2880,6 +2994,7 @@ class App:
         self.stop_evt = threading.Event()
         self.chain_files = None   # queued files for a Tesseract pass after the Gemini pass
         self.chain_embed = None   # embeddings config to run after the Gemini / Tesseract pass
+        self.run_files, self.run_passes, self.run_min = [], set(), 40   # for the end-of-run summary
         cfg = self.load_cfg()
         self.models = load_model_list()
 
@@ -2891,6 +3006,7 @@ class App:
         self.v_url = sv("base_url", DEFAULT_URL)
         self.v_model = sv("model", "gemini-2.5-flash")
         self.v_rotate = tk.BooleanVar(value=bool(cfg.get("rotate")))
+        self.v_spread = tk.BooleanVar(value=bool(cfg.get("spread_keys")))
         self.v_db = sv("db_path", os.path.join(APP_DIR, "ocr_library.db"))
         self.v_dpi = sv("dpi", 200)
         self.v_delay = sv("delay", 6)
@@ -2918,6 +3034,7 @@ class App:
         self.v_esleep = sv("embed_sleep", 60)
         self.v_emax = sv("embed_max_chars", 4000)
         self.v_emin = sv("embed_min_chars", 40)
+        self.v_eworkers = sv("embed_workers", 1)
         self.v_eafter = tk.BooleanVar(value=bool(cfg.get("embed_after", False)))
         self.prompt_text = cfg["prompt"] if (cfg.get("prompt") and cfg.get("prompt_rev") == PROMPT_REV) else DEFAULT_PROMPT
         self.build()
@@ -2990,6 +3107,7 @@ class App:
         self.cb_model.pack(side="left", **pad)
         self.cb_model.bind("<<ComboboxSelected>>", self.on_model_pick)
         ttk.Checkbutton(mrow, text="Rotate", variable=self.v_rotate).pack(side="left", **pad)
+        ttk.Checkbutton(mrow, text="Spread keys", variable=self.v_spread).pack(side="left", **pad)
         ttk.Button(mrow, text="Test connection", command=self.test_conn).pack(side="left", **pad)
 
         f = ttk.LabelFrame(r, text="PDF books (queue - processed top to bottom; drop PDFs or folders here)")
@@ -3067,13 +3185,13 @@ class App:
         f.columnconfigure(1, weight=1)
         ttk.Label(f, text="API keys").grid(row=0, column=0, sticky="w", **pad)
         ttk.Entry(f, textvariable=self.v_ekeys, show="•").grid(row=0, column=1, sticky="ew", **pad)
-        ttk.Label(f, text="comma-separated, rotated on quota errors (blank = the Gemini key above)"
+        ttk.Label(f, text="comma-separated; spread over all keys, an unusable key is skipped (blank = the Gemini key above)"
                   ).grid(row=0, column=2, sticky="w", **pad)
         row = ttk.Frame(f)
         row.grid(row=1, column=0, columnspan=3, sticky="w")
         for i, (lbl, var, w) in enumerate((("Model", self.v_emodel, 20), ("Batch (max 100)", self.v_ebatch, 5),
                                             ("Pause (s)", self.v_esleep, 5), ("Max chars", self.v_emax, 6),
-                                            ("Min chars", self.v_emin, 5))):
+                                            ("Min chars", self.v_emin, 5), ("Workers", self.v_eworkers, 4))):
             ttk.Label(row, text=lbl).grid(row=0, column=2 * i, sticky="e", padx=(8, 2), pady=3)
             ttk.Entry(row, textvariable=var, width=w).grid(row=0, column=2 * i + 1, pady=3)
         row2 = ttk.Frame(f)
@@ -3110,6 +3228,8 @@ class App:
         self.btn_stop.pack(side="left", **pad)
         self.v_showprompt = tk.BooleanVar(value=False)
         ttk.Button(f, text="Pop out log", command=self.pop_log).pack(side="right", **pad)
+        self.btn_status = ttk.Button(f, text="Full DB status", command=self.full_status)
+        self.btn_status.pack(side="right", **pad)
         ttk.Checkbutton(f, text="Show prompt", variable=self.v_showprompt,
                         command=self.toggle_prompt).pack(side="right", **pad)
         self.bar = ttk.Progressbar(f, mode="determinate")
@@ -3126,6 +3246,17 @@ class App:
         self.log_box.tag_config("MARK", foreground="#1a56db")
         self.log_box.tag_config("WARN", foreground="#c2570c")
         self.log_box.tag_config("ERROR", foreground="#b3261e", background="#ffe9d6")
+        self.summ_tabs(self.log_box)
+
+    def summ_tabs(self, box):
+        """Purple SUMM tag with pixel tab stops: the Book field is right-aligned (ends at the first stop), the
+        other columns start at fixed stops - independent of the glyph widths of Arabic titles."""
+        cw = tkfont.Font(font=box.cget("font")).measure("0")
+        x1 = (17 + 36 + 1) * cw                  # 17 = length of the "[hh:mm:ss] SUMM  " prefix, 36 = title width
+        x2 = x1 + 2 * cw
+        step = 14 * cw
+        box.tag_config("SUMM", foreground="#7b1fa2",
+                       tabs=(x1, "right", x2, "left", x2 + step, "left", x2 + 2 * step, "left", x2 + 3 * step, "left"))
 
     def toggle_prompt(self):
         if self.v_showprompt.get():
@@ -3147,8 +3278,9 @@ class App:
                         ("WARN", {"foreground": "#c2570c"}),
                         ("ERROR", {"foreground": "#b3261e", "background": "#ffe9d6"})):
             box.tag_config(tag, **kw)
+        self.summ_tabs(box)
         for line in self.log_box.get("1.0", "end-1c").split("\n"):
-            m = re.match(r"\[[\d:]+\] (INFO|WARN|ERROR)\s+(.*)", line)
+            m = re.match(r"\[[\d:]+\] (INFO|WARN|ERROR|SUMM)\s+(.*)", line)
             tag = "MARK" if m and m.group(1) == "INFO" and _MARK_RE.match(m.group(2)) else (m.group(1) if m else "INFO")
             box.insert("end", line + "\n", tag)
         box.see("end")
@@ -3223,6 +3355,7 @@ class App:
             elif k in old:
                 data[k] = old[k]
         data["rotate"] = bool(self.v_rotate.get())
+        data["spread_keys"] = bool(self.v_spread.get())
         data["models"] = old.get("models") or [dict(m) for m in DEFAULT_MODELS]    # the model list is never overwritten
         data["tess_after"] = bool(self.v_tafter.get())
         self.put_embed_fields(data)
@@ -3242,7 +3375,8 @@ class App:
     def put_embed_fields(self, data):
         """Writes the Embeddings settings (read straight from the window) into a config dict."""
         for k, var in (("embed_model", self.v_emodel), ("embed_batch", self.v_ebatch), ("embed_sleep", self.v_esleep),
-                       ("embed_max_chars", self.v_emax), ("embed_min_chars", self.v_emin)):
+                       ("embed_max_chars", self.v_emax), ("embed_min_chars", self.v_emin),
+                       ("embed_workers", self.v_eworkers)):
             data[k] = var.get()
         data["embed_after"] = bool(self.v_eafter.get())
         data["embed_keys"] = self.v_ekeys.get() if self.v_remember.get() else ""
@@ -3337,6 +3471,7 @@ class App:
                 "embed_sleep": max(float(self.v_esleep.get()), 0.0),
                 "embed_max_chars": max(int(self.v_emax.get()), 200),
                 "embed_min_chars": max(int(self.v_emin.get()), 0),
+                "embed_workers": max(int(self.v_eworkers.get() or 1), 1),
                 "embed_rebuild": bool(rebuild),
             }
         except ValueError:
@@ -3365,7 +3500,7 @@ class App:
                 "think": self.v_think.get().strip().lower(),
                 "rotate": bool(self.v_rotate.get()),
                 "img_fmt": self.v_imgfmt.get().strip().lower() or "png",
-                "workers": max(1, min(int(self.v_workers.get() or 1), 8)),
+                "workers": max(1, int(self.v_workers.get() or 1)),
                 "max_tokens": int(self.v_maxtok.get()),
                 "start": opt_int(self.v_start),
                 "end": opt_int(self.v_end),
@@ -3384,7 +3519,10 @@ class App:
         for k in split_keys(cfg["api_key"]) + split_keys(self.v_ekeys.get()):
             if k not in pool:
                 pool.append(k)
-        cfg["ks"] = _SharedKeys(pool)
+        cfg["ks"] = _SharedKeys(pool, spread=bool(self.v_spread.get()))
+        if len(pool) > 1:
+            self.ui_log("INFO", f"API keys: {len(pool)}, " + ("requests spread over all keys"
+                        if self.v_spread.get() else "one key at a time (the next one when it fails)"))
         cfg["rotator"] = None
         if cfg["rotate"]:
             listed = [m for m in self.models if model_enabled(m)]
@@ -3451,6 +3589,14 @@ class App:
         self.btn_embed.config(state="disabled" if busy else "normal")
         self.btn_rebuild.config(state="disabled" if busy else "normal")
         self.btn_stop.config(state="normal" if busy else "disabled")
+        self.update_status_btn()
+
+    def update_status_btn(self):
+        """Full DB status stays off while a job runs (its counts would be mid-run) or while it is itself reading."""
+        if getattr(self, "btn_status", None) is None:
+            return
+        off = getattr(self, "_busy", False) or getattr(self, "_status_reading", False)
+        self.btn_status.config(state="disabled" if off else "normal")
 
     # -- actions -------------------------------------------------------------
     def add_paths(self, paths):
@@ -3918,6 +4064,7 @@ class App:
         self.stop_evt = threading.Event()
         self.bar["value"] = 0
         self.set_busy(True)
+        self.run_files, self.run_passes = files, set()
         self.worker = Worker(cfg, files, self.q, self.stop_evt)
         self.worker.start()
 
@@ -3943,6 +4090,7 @@ class App:
         self.stop_evt = threading.Event()
         self.bar["value"] = 0
         self.set_busy(True)
+        self.run_files, self.run_passes = files, set()
         self.worker = SplitWorker(cfg, files, self.q, self.stop_evt)
         self.worker.start()
 
@@ -3950,6 +4098,7 @@ class App:
         if self.worker is not None and self.worker.is_alive():
             messagebox.showerror("Busy", "A job is already running.")
             return
+        standalone = files is None
         tcfg = tcfg or self.get_tess_cfg()
         if not tcfg:
             return
@@ -3961,6 +4110,8 @@ class App:
         self.stop_evt = threading.Event()
         self.bar["value"] = 0
         self.set_busy(True)
+        if standalone:
+            self.run_files, self.run_passes = files, set()
         self.worker = TessWorker(tcfg, files, self.q, self.stop_evt)
         self.worker.start()
 
@@ -3971,15 +4122,71 @@ class App:
         if rebuild and not messagebox.askyesno("Rebuild all", "Drops every stored vector and embeds every page again "
                                                "through the API (slow, uses quota). Continue?"):
             return
+        standalone = ecfg is None
         ecfg = ecfg or self.get_embed_cfg(rebuild)
         if not ecfg:
             return
+        self.run_min = ecfg.get("embed_min_chars", 40)
+        if standalone:
+            self.run_files, self.run_passes = self.queued_files(), set()
         self.save_embed_cfg()
         self.stop_evt = threading.Event()
         self.bar["value"] = 0
         self.set_busy(True)
         self.worker = EmbedWorker(ecfg, self.q, self.stop_evt)
         self.worker.start()
+
+    def log_run_summary(self):
+        """End-of-run summary for the books of this run (see summarize_books)."""
+        files, passes = self.run_files, self.run_passes
+        if not files or not passes:
+            return
+        def opt(v):
+            try:
+                return int(v.get().strip())
+            except (ValueError, AttributeError):
+                return None
+        try:
+            db = sqlite3.connect(self.v_db.get().strip())
+        except sqlite3.Error as e:
+            self.ui_log("SUMM", f"Summary unavailable: {e}")
+            return
+        try:
+            items = []
+            for f_ in files:
+                row = db.execute("SELECT id FROM books WHERE file_path=?", (f_["path"],)).fetchone()
+                items.append((f_["title"] or os.path.basename(f_["path"]), row[0] if row else None))
+            summarize_books(db, items, passes, opt(self.v_start) or 1, opt(self.v_end), self.run_min, self.ui_log)
+        finally:
+            db.close()
+
+    def full_status(self):
+        """Status of EVERY book in the database, all three passes; read-only, runs in a background thread."""
+        path = self.v_db.get().strip()
+        if not path or not os.path.isfile(path):
+            messagebox.showerror("Database", "Database file not found: " + path)
+            return
+        try:
+            emin = max(int(self.v_emin.get().strip()), 0)
+        except ValueError:
+            emin = 40
+        self._status_reading = True
+        self.update_status_btn()
+        def work():
+            try:
+                db = sqlite3.connect(path)
+                try:
+                    rows = db.execute("SELECT title, id FROM books ORDER BY id").fetchall()
+                    emit = lambda lvl, msg: self.q.put(("log", lvl, msg))
+                    emit("SUMM", f"FULL DB STATUS - {len(rows)} book(s)")
+                    summarize_books(db, rows, {"gemini", "tesseract", "embed"}, 1, None, emin, emit)
+                finally:
+                    db.close()
+            except Exception as e:
+                self.q.put(("log", "ERROR", f"Full DB status failed: {e}"))
+            finally:
+                self.q.put(("status_done",))
+        threading.Thread(target=work, daemon=True).start()
 
     def stop(self):
         self.stop_evt.set()
@@ -3997,22 +4204,125 @@ class App:
                     _, cur, tot, txt = m
                     self.bar["maximum"], self.bar["value"] = tot, cur
                     self.lbl.config(text=f"{cur}/{tot}  {txt}"[:60])
+                elif m[0] == "status_done":
+                    self._status_reading = False
+                    self.update_status_btn()
                 elif m[0] == "done":
                     self.set_busy(False)
                     self.lbl.config(text="Idle")
                     self.ui_log("INFO", "Run finished.")
+                    self.run_passes.add(m[1])
+                    chained = False
                     if m[1] == "gemini" and self.chain_files and not self.stop_evt.is_set():
                         files, tcfg = self.chain_files
                         self.chain_files = None
                         self.ui_log("INFO", "Starting the Tesseract pass ...")
                         self.start_tess(files, tcfg)
+                        chained = True
                     elif m[1] in ("gemini", "tesseract") and self.chain_embed and not self.stop_evt.is_set():
                         ecfg, self.chain_embed = self.chain_embed, None
                         self.ui_log("INFO", "Starting the embeddings run ...")
                         self.start_embed(ecfg)
+                        chained = True
+                    if not chained:
+                        self.log_run_summary()
         except queue.Empty:
             pass
         self.root.after(150, self.poll)
+
+
+def summarize_books(db, items, passes, first, last, min_chars, emit):
+    """Table of one row per book: OCR / Tesseract / Embed status read back from the database (read-only).
+    items = [(title, book_id|None)]; passes = which passes to report on ('gemini', 'tesseract', 'embed'; the
+    others show a dash). Every column has a fixed width so each one can be followed vertically."""
+    ok, bad, na = "\u2714", "\u2718", "\u2013"
+    TW = 36                                                    # max title length (GUI right-aligns it with a tab stop)
+
+    def one(sql, *a):
+        try:
+            return db.execute(sql, a).fetchone()[0] or 0
+        except sqlite3.Error:
+            return 0
+    rows, wmax = [], 1
+    for title, bid in items:
+        info = db.execute("SELECT total_pages FROM books WHERE id=?", (bid,)).fetchone() if bid else None
+        title = (title or "?").replace("\n", " ")
+        title = title if len(title) <= TW else title[:TW - 1] + "\u2026"
+        if not info:
+            rows.append((title, None, None, None, None, True))
+            continue
+        total = info[0] or 0
+        hi = min(last or total, total)
+        want = max(hi - first + 1, 0)
+        wmax = max(wmax, len(str(want)))
+        rng = (bid, first, hi)
+        cells, notes, bad_any = [None, None, None], "", False
+        if "gemini" in passes:
+            d = one("SELECT COUNT(*) FROM pages WHERE book_id=? AND status='done' AND pdf_page BETWEEN ? AND ?", *rng)
+            fl = one("SELECT COUNT(*) FROM pages WHERE book_id=? AND status='error' AND pdf_page BETWEEN ? AND ?", *rng)
+            rc = one("SELECT COUNT(*) FROM pages WHERE book_id=? AND status='error' AND finish_reason='RECITATION'"
+                     " AND pdf_page BETWEEN ? AND ?", *rng)
+            good = d >= want
+            bad_any |= not good
+            cells[0] = (ok if good else bad, d, want)
+            if fl:
+                notes = f"{fl} failed" + (f", {rc} RECITATION" if rc else "")
+        if "tesseract" in passes:
+            d = one("SELECT COUNT(DISTINCT pdf_page) FROM word_boxes WHERE book_id=? AND pdf_page BETWEEN ? AND ?", *rng)
+            good = d >= want
+            bad_any |= not good
+            cells[1] = (ok if good else bad, d, want)
+        if "embed" in passes:
+            cond = "p.status='done' AND p.pdf_page BETWEEN ? AND ?"
+            elig = one(f"SELECT COUNT(*) FROM pages p WHERE p.book_id=? AND {cond} AND length(p.text_norm)>=?",
+                       bid, first, hi, min_chars)
+            emb = one("SELECT COUNT(*) FROM page_embeddings e JOIN pages p ON p.id=e.page_id "
+                      f"WHERE e.book_id=? AND {cond} AND length(p.text_norm)>=?", bid, first, hi, min_chars)
+            short = one(f"SELECT COUNT(*) FROM pages p WHERE p.book_id=? AND {cond} "
+                        "AND (p.text_norm IS NULL OR length(p.text_norm)<?)", bid, first, hi, min_chars)
+            if elig == 0:
+                cells[2] = (na, None, None)                    # nothing to embed (yet): not a success, not a gap
+            else:
+                good = emb >= elig and emb + short >= want
+                bad_any |= not good
+                cells[2] = (ok if good else bad, emb + short, want)
+        rows.append((title, cells[0], cells[1], cells[2], notes, bad_any))
+    # Fields are separated by TABs: the log widget places them at pixel tab stops (see App.summ_tabs), the title
+    # right-aligned, so Arabic glyph widths cannot push the later columns sideways.
+    def cell(c):
+        if c is None:
+            return "| " + na
+        mark, d, want = c
+        return f"| {mark} n/a" if d is None else f"| {mark} {d:>4}/{want:>4}"
+    emit("SUMM", "\tBook\t| OCR\t| Tesseract\t| Embed\t| Notes")
+    emit("SUMM", "\t" + "-" * TW + "\t+" + "-" * 12 + "\t+" + "-" * 12 + "\t+" + "-" * 12 + "\t+" + "-" * 22)
+    complete = incomplete = 0
+    for title, c0, c1, c2, notes, bad_any in rows:
+        if notes is None:
+            emit("SUMM", f"\t{title}\t| not stored")
+        else:
+            emit("SUMM", f"\t{title}\t{cell(c0)}\t{cell(c1)}\t{cell(c2)}\t| {notes}".rstrip(" |"))
+        complete += not bad_any
+        incomplete += bad_any
+    emit("SUMM", f"RUN: {complete} complete, {incomplete} incomplete")
+
+
+def headless_status(path):
+    """python gemini_ocr_pipeline.py --status [file.db]  (prints the full status of every book)."""
+    try:
+        db = sqlite3.connect(path)
+        rows = db.execute("SELECT title, id FROM books ORDER BY id").fetchall()
+    except sqlite3.Error as e:
+        print(f"Cannot read {path}: {e}")
+        return 1
+    try:
+        min_chars = int(json.load(open(CFG_PATH, encoding="utf-8")).get("embed_min_chars") or 40)
+    except (OSError, ValueError):
+        min_chars = 40
+    summarize_books(db, rows, {"gemini", "tesseract", "embed"}, 1, None, min_chars,
+                    lambda lvl, msg: print(f"{lvl:<5} {msg.replace(chr(9), '  ')}", flush=True))
+    db.close()
+    return 0
 
 
 def headless_embed(rebuild):
@@ -4030,7 +4340,8 @@ def headless_embed(rebuild):
            "embed_batch": min(max(int(saved.get("embed_batch") or 100), 1), 100),
            "embed_sleep": float(saved.get("embed_sleep") or 60),
            "embed_max_chars": int(saved.get("embed_max_chars") or 4000),
-           "embed_min_chars": int(saved.get("embed_min_chars") or 40), "embed_rebuild": rebuild}
+           "embed_min_chars": int(saved.get("embed_min_chars") or 40),
+           "embed_workers": max(int(saved.get("embed_workers") or 1), 1), "embed_rebuild": rebuild}
     q, stop = queue.Queue(), threading.Event()
     w = EmbedWorker(cfg, q, stop)
     w.start()
@@ -4056,6 +4367,13 @@ if __name__ == "__main__":
         sys.exit(0)
     if len(sys.argv) == 3 and sys.argv[1] == "--renormalize":      # headless: python script.py --renormalize file.db
         print(f"Re-normalized {renormalize_db(sys.argv[2])} pages")
+    elif "--status" in sys.argv:                                   # headless: full status of every book
+        rest = [a for a in sys.argv[1:] if a != "--status"]
+        try:
+            _p = rest[0] if rest else json.load(open(CFG_PATH, encoding="utf-8")).get("db_path")
+        except (OSError, ValueError):
+            _p = None
+        sys.exit(headless_status(_p or os.path.join(APP_DIR, "ocr_library.db")))
     elif "--embed" in sys.argv:                                    # headless embeddings run
         sys.exit(headless_embed("--rebuild" in sys.argv))
     elif "--slim" in sys.argv:                                     # headless one-time shrink
