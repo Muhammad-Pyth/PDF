@@ -798,6 +798,25 @@ def call_gemini(cfg, img_b64, stop, log, prompt=None, schema=None):
     raise PageError(f"every listed model failed on this page (last: {last[:200]})")
 
 
+MAX_KEY_SPINS = 3                                # on a rate limit, try at most this many other keys, then all workers pause
+_REASON = {"t": 0.0}
+
+
+def _log_429(txt, log):
+    """Show Google's own reason for a rate limit (at most once a minute)."""
+    with _GATE_LOCK:
+        if time.time() - _REASON["t"] < 60:
+            return
+        _REASON["t"] = time.time()
+    log("429 reason: " + " ".join(txt.split())[:300], "WARN")
+
+
+_SESSION = requests.Session()                    # one pool of kept-alive connections for all workers
+_SESSION.mount("https://", requests.adapters.HTTPAdapter(pool_connections=4, pool_maxsize=32))
+MAX_INFLIGHT = 5                                 # page images sent at once (limited by your upload speed, not by keys)
+_INFLIGHT = threading.Semaphore(MAX_INFLIGHT)
+
+
 def _call_gemini_one(cfg, img_b64, stop, log, prompt=None, schema=None, rotate=False):
     url = f"{cfg['base_url'].rstrip('/')}/models/{cfg['model']}:generateContent"
     ks = cfg.get("ks")                         # key pool (None = the single API key)
@@ -841,18 +860,21 @@ def _call_gemini_one(cfg, img_b64, stop, log, prompt=None, schema=None, rotate=F
                 raise InterruptedError()
         t0 = time.time()
         tmo = float(cfg.get("timeout") or 90) * (2 if (prompt or schema) else 1)   # TOC / index / slices answer longer
+        while not _INFLIGHT.acquire(timeout=1):
+            if stop.is_set():
+                raise InterruptedError()
+        t0 = time.time()
         try:
-            r = requests.post(url, headers=headers, json=body, timeout=(60, tmo))   # 60 = connect AND image upload per send
+            try:
+                r = _SESSION.post(url, headers=headers, json=body, timeout=(60, tmo))   # 60 = connect AND image upload per send
+            finally:
+                _INFLIGHT.release()
         except requests.RequestException as e:
             last = f"network error after {int(time.time() - t0)}s: {e}"
-            wait = min(wait, 5 * 2 ** attempt)        # transient: retry soon (the next key in turn takes it)
-            if ks:
-                ks.penalize(kidx, 120)
+            wait = min(wait, 5 * 2 ** attempt)        # transient: retry soon
         else:
             if time.time() - t0 > 45:
                 log(f"slow reply: {int(time.time() - t0)}s (key #{kidx + 1})", "WARN")
-            if ks and time.time() - t0 > 30:
-                ks.penalize(kidx, 300)
             if r.status_code == 200:
                 data = r.json()
                 if rotate and _bad_output(data):
@@ -885,11 +907,12 @@ def _call_gemini_one(cfg, img_b64, stop, log, prompt=None, schema=None, rotate=F
                     continue
                 if "PerDay" in txt:
                     raise QuotaExhausted(last)
-                if ks and spun < ks.live() - 1:      # per-minute limit: try the next key before waiting
+                _log_429(txt, log)
+                if ks and spun < min(ks.live() - 1, MAX_KEY_SPINS):      # try a few other keys, then wait
                     spun += 1
                     if spun == 1:
                         log(f"key #{kidx + 1} of {len(ks.keys)} rate-limited (per minute): trying the other keys", "WARN")
-                    ks.rotate(kidx, _retry_delay(txt, 20.0))
+                    ks.rotate(kidx, _retry_delay(txt, 60.0))
                     attempt -= 1
                     continue
                 if rotate:                            # per-minute limit of this model: next model, no waiting
