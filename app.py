@@ -3460,6 +3460,28 @@ def _next_live_key(current, exhausted, n):
     return None
 
 
+def _pick_rested_key(key_index, exhausted, avoid, last_done, n, rest):
+    """Spread keys: the next key (round-robin) whose own rest period has ended.
+    Returns (key, seconds_to_wait); the wait is > 0 only when every usable key is still resting.
+    With a single live key it returns that key at once (the old pacing between batches then applies)."""
+    if n - len(exhausted) <= 1:
+        return key_index, 0.0
+    now = time.monotonic()
+    best, best_ready = None, None
+    for step in range(1, n + 1):
+        k = (key_index + step) % n
+        if k in exhausted or k in avoid:
+            continue
+        ready = last_done.get(k, -1e9) + rest
+        if ready <= now:
+            return k, 0.0
+        if best_ready is None or ready < best_ready:
+            best, best_ready = k, ready
+    if best is None:
+        return key_index, 0.0
+    return best, best_ready - now
+
+
 def _slides_fingerprint(c):
     """(slide count, highest slide id). slides.id is AUTOINCREMENT, so any
     insert raises the max id and any delete lowers the count: the fingerprint
@@ -3767,6 +3789,13 @@ def _run_embedding_job_body():
             is_rebuild=is_rebuild, before_count=before_count, paused_at=None,
         )
 
+    last_done = {}       # key index -> time its last batch finished (each key rests EMBED_BATCH_SLEEP_CFG on its own)
+    force_key = False    # True while a failed batch is retried on the same key (keeps the failure count per key)
+    key_rest = EMBED_BATCH_SLEEP_CFG + 2
+    if len(keys) - len(exhausted) > 1:
+        print(f"[INFO] Spread keys: batches rotate over {len(keys) - len(exhausted)} live keys; "
+              f"each key rests {key_rest}s after its own batch.")
+
     i = 0  # position in ids — only advances once a whole batch is handled
     while i < len(ids):
         # Pause/cancel is also checked before every sub-request, inside every
@@ -3794,8 +3823,18 @@ def _run_embedding_job_body():
                 batch_done.update(sub)  # all deleted/emptied since the survey
                 continue
 
+            if not force_key:
+                key_index, wait = _pick_rested_key(key_index, exhausted, transient_failed, last_done,
+                                                   len(keys), key_rest)
+                if wait > 0 and _embed_sleep(wait):
+                    stack.append(sub)
+                    paused = True
+                    aborted = True
+                    break
+            force_key = False
             current_key = keys[key_index]
             vectors, kind, detail = embed_batch_classified([r[2] for r in rows], current_key)
+            last_done[key_index] = time.monotonic()
 
             if kind is None:
                 consecutive_failures = 0
@@ -3897,10 +3936,12 @@ def _run_embedding_job_body():
                 print(f"[WARN] Batch {i // EMBED_BATCH_SIZE + 1} failed with key #{key_index + 1} "
                       f"({kind}; consecutive failures: {consecutive_failures}/{KEY_EXHAUST_THRESHOLD})")
                 stack.append(sub)  # retry this same work with the current or new key
+                force_key = True
                 if consecutive_failures >= KEY_EXHAUST_THRESHOLD:
                     exhausted.add(key_index)
                     keys_exhausted = len(exhausted)
                     consecutive_failures = 0
+                    force_key = False
                     print(f"[WARN] Key #{key_index + 1} considered exhausted ({kind}).")
                     nxt = _next_live_key(key_index, exhausted, len(keys))
                     if nxt is None:
@@ -3952,7 +3993,9 @@ def _run_embedding_job_body():
         # Pacing between batches to respect free-tier TPM limits — slept in
         # small slices so a pause/cancel lands within a fraction of a second
         # instead of waiting out the whole embed_batch_sleep.
-        if _embed_sleep(EMBED_BATCH_SLEEP_CFG):
+        # With several live keys each key rests on its own (see _pick_rested_key), so this
+        # global pause only applies when a single key is left.
+        if len(keys) - len(exhausted) <= 1 and _embed_sleep(EMBED_BATCH_SLEEP_CFG):
             paused = True
             break
 
