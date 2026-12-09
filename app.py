@@ -444,6 +444,8 @@ _UI_STATE_DEFAULTS = {
     'ocr_curtain_width': None,          # OCR curtain (المقالات والكتب الممسوحة): own width, like cat_curtain_width
     'ocr_group_mode': 'author',         # OCR curtain: how الكتب are grouped ('author' | 'category')
     'ocr_curtain_open': False,          # OCR curtain: remembered open state (global, not per-tab)
+    'ocr_articles_collapsed': False,    # OCR curtain: المقالات section title collapsed (global)
+    'ocr_books_collapsed': False,       # OCR curtain: الكتب section title collapsed (global)
     'ocr_zoom': None,                   # scanned reader: last zoom/fit chosen via the toolbar buttons (global, float; None -> fit width)
     'sidebar_collapsed': False,
     'qp_last_book': {},                 # {'tafsir': id, 'e3rab': id, 'asbab': id, 'nasekh': id}
