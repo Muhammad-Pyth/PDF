@@ -5460,6 +5460,7 @@ function isOcrCurtainOpen() {
 
 function setupOcrCurtain() {
     if (!ocrCurtain || !ocrToggleIcon || !ocrResizeHandle) return;
+    restoreOcrSectionCollapse();   // saved UI state is loaded by now
 
     var savedWidth = uiStateGet(UI_STATE_OCR_WIDTH_KEY, null);
     if (savedWidth) {
@@ -5891,6 +5892,15 @@ function updateOcrGroupToggle() {
     updateOcrGroupToggle();
 })();
 
+// Applies the saved open/closed state of المقالات / الكتب. Called from setupOcrCurtain, i.e. after the saved UI
+// state has loaded (reading it while this file is still being parsed would always give the default).
+function restoreOcrSectionCollapse() {
+    Object.keys(ocrCollapseKeys).forEach(function(id) {
+        var sec = document.getElementById(id);
+        if (sec) sec.classList.toggle('ocr-collapsed', uiStateGet(ocrCollapseKeys[id], false) === true);
+    });
+}
+
 // المقالات / الكتب: a click on a section title (not on the buttons inside it) collapses / expands its list.
 // The choice is remembered per section; while a filter is active the matches show regardless.
 var ocrCollapseKeys = { 'ocr-articles-section': 'ocr_articles_collapsed', 'ocr-books-section': 'ocr_books_collapsed' };
@@ -5899,7 +5909,6 @@ var ocrCollapseKeys = { 'ocr-articles-section': 'ocr_articles_collapsed', 'ocr-b
         var sec = document.getElementById(id);
         var title = sec ? sec.querySelector('.ocr-section-title') : null;
         if (!title) return;
-        sec.classList.toggle('ocr-collapsed', uiStateGet(ocrCollapseKeys[id], false) === true);
         title.addEventListener('click', function(e) {
             if (e.target.closest && e.target.closest('.ocr-group-toggle')) return;
             var collapsed = !sec.classList.contains('ocr-collapsed');
