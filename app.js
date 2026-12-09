@@ -5646,6 +5646,9 @@ function applyOcrLibrary(data, sig) {
     ocrMarkGoneTabs();
     scannedRefreshStructure();      // the open scanned document's page labels / TOC marks follow the change
     renderOcrPanel();
+    // First arrival of the list: a scanned book may already be open (restored tab) whose expand step was skipped
+    // because the list was not there yet. Do it now.
+    if (firstLoad && ocrCurrent.id != null) ocrRevealDocument(ocrCurrent.id);
 }
 
 function ocrLoadStructure(doc) {
