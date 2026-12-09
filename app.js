@@ -450,6 +450,9 @@ document.addEventListener('DOMContentLoaded', function() {
 function setupEventListeners() {
     document.getElementById('btn-refresh').addEventListener('click', refreshLibrary);
     document.getElementById('btn-embed').addEventListener('click', onEmbedButtonClick);
+    // Hint for the hidden Shift+click action (see startLibraryReembed). Done before setEmbedBtnTitle()
+    // first runs, so the hint is part of the tooltip it restores.
+    document.getElementById('btn-embed').title += ' — Shift+نقر: إعادة بناء كل التمثيلات من جديد';
     document.getElementById('btn-import-toc-all').addEventListener('click', startImportTocAll);
     document.getElementById('btn-import-toc-all-stop').addEventListener('click', stopImportTocAll);
     document.getElementById('btn-embed-cancel').addEventListener('click', cancelEmbedding);
@@ -1800,9 +1803,13 @@ function refreshLibrary() {
 var embedPollInterval = null;
 var embedCancelRequested = false; // set by cancelEmbedding(); cleared when the run ends or restarts
 
-function onEmbedButtonClick() {
+function onEmbedButtonClick(e) {
     var btn = document.getElementById('btn-embed');
     var state = btn.dataset.state || 'idle';
+    if (e && e.shiftKey) {
+        startLibraryReembed(state);
+        return;
+    }
     if (state === 'running') {
         pauseEmbedding();
     } else {
@@ -1813,11 +1820,60 @@ function onEmbedButtonClick() {
     }
 }
 
-function startEmbedding() {
+// ── Library-wide re-embedding (Shift+click on ⚡ تمثيلات) ──
+// Two confirmation steps, with a one-slide test of the configured model in between. Nothing is deleted
+// server-side until the second confirmation; then /api/embed/rebuild/start clears every embedding and runs
+// the normal job (same button state, toast, pause/stop and result report as a normal run).
+function startLibraryReembed(state) {
+    if (state !== 'idle') {
+        showAppAlert('لا يمكن بدء إعادة بناء كاملة أثناء وجود عملية تمثيلات جارية أو متوقفة مؤقتاً. أكملها أو ألغِها (إيقاف) أولاً.');
+        return;
+    }
+    showAppConfirm(
+        'إعادة بناء كل التمثيلات الدلالية للمكتبة\n\n' +
+        'ستُحذف جميع التمثيلات الدلالية الحالية، ثم تُبنى من جديد بالنموذج المضبوط في config.ini. ' +
+        'يتطلب ذلك وقتاً طويلاً، وقد يمتد لأيام بحسب الحد اليومي للمفاتيح. ' +
+        'وإلى أن يكتمل البناء يشمل البحث الدلالي جزءاً فقط من المكتبة (البحث النصي لا يتأثر).\n\n' +
+        'سيُجرى الآن اختبار بصفحة واحدة، ولن يُحذف شيء قبل نجاحه وقبل تأكيدك النهائي.',
+        runReembedCheck,
+        { confirmLabel: 'متابعة' }
+    );
+}
+
+function runReembedCheck() {
+    showJobToast('جارٍ اختبار النموذج الجديد...');
+    fetch('/api/embed/rebuild/check', { method: 'POST' })
+        .then(function(res) { return res.json(); })
+        .then(function(data) {
+            hideJobToast();
+            if (data.status !== 'ok') {
+                showAppAlert(data.message || 'فشل اختبار النموذج. لم يُحذف شيء.', { isError: true });
+                return;
+            }
+            var msg = 'نجح الاختبار ✓\n\n' +
+                'النموذج: ' + data.model + '\n' +
+                'طول المتجه: ' + data.dim;
+            if (data.size_changed) {
+                msg += ' (يختلف عن الحالي: ' + data.current_dim + ' — سيُعاد إنشاء جدولَي البحث الدلالي)';
+            }
+            msg += '\n\n⚠️ تأكيد نهائي: ستُحذف الآن ' + data.embedded + ' تمثيلاً دلالياً، ' +
+                'وتُبنى ' + data.slides + ' صفحة من جديد. لا يمكن التراجع عن هذه الخطوة. ' +
+                'يُنصح بأخذ نسخة احتياطية من library.db قبل المتابعة.';
+            showAppConfirm(msg, function() { startEmbedding('/api/embed/rebuild/start'); },
+                           { confirmLabel: 'حذف وإعادة البناء' });
+        })
+        .catch(function(err) {
+            hideJobToast();
+            console.error('Re-embed check error:', err);
+            showAppAlert('تعذر الاتصال بالخادم. تأكد من تشغيله.', { isError: true });
+        });
+}
+
+function startEmbedding(url) {
     var btn = document.getElementById('btn-embed');
     var btnRefresh = document.getElementById('btn-refresh');
 
-    fetch('/api/embed/start', { method: 'POST' })
+    fetch(url || '/api/embed/start', { method: 'POST' })
         .then(function(res) { return res.json(); })
         .then(function(data) {
             if (data.status === 'error') {
