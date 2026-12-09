@@ -273,6 +273,8 @@ BINARY_PREFILTER_CANDIDATES = config.getint    ('settings', 'binary_prefilter_ca
 EMBED_BATCH_SIZE_CFG      = config.getint  ('settings', 'embed_batch_size',           fallback=100)
 EMBED_MAX_CHARS_CFG       = config.getint  ('settings', 'embed_max_chars',            fallback=4000)
 EMBED_BATCH_SLEEP_CFG     = config.getint  ('settings', 'embed_batch_sleep',          fallback=60)
+# How many batch requests may be out at the same time (each on its own key). 1 = one at a time (the old behaviour).
+EMBED_INFLIGHT_CFG        = config.getint  ('settings', 'embed_inflight',             fallback=1)
 EMBED_MAX_RETRIES_CFG     = config.getint  ('settings', 'embed_max_retries',          fallback=1)
 EMBED_BASE_DELAY_CFG      = config.getint  ('settings', 'embed_base_delay',           fallback=2)
 EMBED_TRANSIENT_TRIES_CFG = config.getint  ('settings', 'embed_transient_tries',      fallback=3)
@@ -3450,6 +3452,102 @@ def _embed_reset_run_state(also_excluded=False):
         _embed_excluded_ids.clear()
 
 
+# ── Library-wide re-embedding (Shift+click on ⚡ تمثيلات) ──
+# While such a rebuild is unfinished, the vectors it writes carry the real model name in embeddings.model
+# (normal runs keep writing the provider name). A small marker file next to the app — not the database —
+# keeps that going if the rebuild is paused/cancelled and continued later, even after a server restart.
+_REEMBED_MARKER = BASE_DIR / 'embed_rebuild_in_progress.json'
+_rebuild_stamp_active = False
+_rebuild_check_result = {}   # last successful test: {'model', 'dim', 'ts'}; needed by /api/embed/rebuild/start
+_VEC_DIM_RE = re.compile(r'\b(float|bit|int8)\[(\d+)\]', re.I)
+
+
+def _embed_model_tag():
+    """What the bulk job writes into embeddings.model for the vectors it creates."""
+    if _rebuild_stamp_active or _REEMBED_MARKER.exists():
+        return GEMINI_EMBED_MODEL
+    return EMBEDDING_PROVIDER
+
+
+def _rebuild_marker_write():
+    global _rebuild_stamp_active
+    _rebuild_stamp_active = True
+    try:
+        _REEMBED_MARKER.write_text(json.dumps({'model': GEMINI_EMBED_MODEL, 'started': datetime.utcnow().isoformat()}),
+                                   encoding='utf-8')
+    except OSError as e:
+        print(f"[WARN] Could not write {_REEMBED_MARKER.name}: {e}")
+
+
+def _rebuild_marker_clear():
+    global _rebuild_stamp_active
+    _rebuild_stamp_active = False
+    try:
+        _REEMBED_MARKER.unlink()
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        print(f"[WARN] Could not remove {_REEMBED_MARKER.name}: {e}")
+
+
+def _rebuild_clear_tables(new_dim):
+    """Empties embeddings, vec_embeddings and vec_embeddings_bin in ONE transaction (rolled back on any error).
+    If the vector size changes, the two search tables are dropped and recreated from their own current
+    definitions with only the size number replaced. Nothing else in the database is touched, except the
+    per-book embedded_count cache, which is reset to 0 (the job refreshes it as batches are stored)."""
+    conn = get_vec_conn() if VEC_AVAILABLE else db_connect()
+    try:
+        c = conn.cursor()
+        ddl = {}
+        for name in ('vec_embeddings', 'vec_embeddings_bin'):
+            r = c.execute("SELECT sql FROM sqlite_master WHERE name=?", (name,)).fetchone()
+            ddl[name] = r[0] if (r and r[0]) else None
+        m = _VEC_DIM_RE.search(ddl['vec_embeddings'] or '')
+        cur_dim = int(m.group(2)) if m else None
+        recreate = bool(new_dim and cur_dim and int(new_dim) != cur_dim)
+        if not conn.in_transaction:
+            c.execute("BEGIN IMMEDIATE")
+        c.execute("DELETE FROM embeddings")
+        for name, sql in ddl.items():
+            if not sql:
+                continue
+            if recreate:
+                new_sql = _VEC_DIM_RE.sub(lambda mm: f"{mm.group(1)}[{int(new_dim)}]", sql)
+                c.execute(f"DROP TABLE {name}")
+                c.execute(new_sql)
+            else:
+                c.execute(f"DELETE FROM {name}")
+        try:
+            c.execute("UPDATE books SET embedded_count = 0")
+        except sqlite3.OperationalError:
+            pass
+        conn.commit()
+        print(f"[INFO] Library-wide re-embed: embeddings and search tables cleared"
+              f"{f' and recreated for {int(new_dim)}-dimension vectors' if recreate else ''}.")
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def _run_rebuild_job(new_dim):
+    """Clears the old embeddings, then runs the normal embedding job (which finds every slide missing).
+    The write lock was taken by /api/embed/rebuild/start; _run_embedding_job releases it."""
+    try:
+        _rebuild_clear_tables(new_dim)
+        _rebuild_marker_write()
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        with _embed_job_lock:
+            _embed_job.update(running=False, status='error',
+                               message='فشل حذف التمثيلات القديمة، ولم يتغير شيء:\n' + str(e))
+        release_library_write_lock()
+        return
+    _run_embedding_job()
+
+
 def _next_live_key(current, exhausted, n):
     """Index of the next key after `current` (wrapping) that is not in
     `exhausted`, or None if every key is exhausted."""
@@ -3480,6 +3578,16 @@ def _pick_rested_key(key_index, exhausted, avoid, last_done, n, rest):
     if best is None:
         return key_index, 0.0
     return best, best_ready - now
+
+
+def _fmt_dur(sec):
+    """Seconds -> '45s', '12m 05s' or '3h 07m' (for the embedding log)."""
+    sec = int(max(0, sec))
+    if sec < 60:
+        return f"{sec}s"
+    if sec < 3600:
+        return f"{sec // 60}m {sec % 60:02d}s"
+    return f"{sec // 3600}h {(sec % 3600) // 60:02d}m"
 
 
 def _slides_fingerprint(c):
@@ -3656,6 +3764,7 @@ def _run_embedding_job_body():
                                message='لا توجد مفاتيح API مضبوطة للتمثيلات الدلالية.')
         return
 
+    model_tag = _embed_model_tag()
     conn = get_vec_conn()
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA synchronous=NORMAL")
@@ -3745,6 +3854,7 @@ def _run_embedding_job_body():
                 processed=0, keys_exhausted=0, rejected=0, is_rebuild=is_rebuild,
                 before_count=before_count, message=done_msg, paused_at=None,
             )
+        _rebuild_marker_clear()
         return
 
     print(f"[INFO] Embedding run: {len(ids)} slides missing embeddings across library.")
@@ -3796,6 +3906,197 @@ def _run_embedding_job_body():
         print(f"[INFO] Spread keys: batches rotate over {len(keys) - len(exhausted)} live keys; "
               f"each key rests {key_rest}s after its own batch.")
 
+    # ── In-flight requests, throughput and logging ──
+    # embed_inflight (config.ini [settings], default 1 = one request at a time, the old behaviour).
+    # With N > 1, up to N batch requests are out at once, each on its own key (see _pf_fill).
+    # DATABASE SAFETY: every database read/write stays on THIS thread and this one connection. The worker
+    # threads only send HTTP requests: they get plain lists of texts and hand back plain lists of numbers.
+    n_batches = (len(ids) + EMBED_BATCH_SIZE - 1) // EMBED_BATCH_SIZE
+    live_keys = len(keys) - len(exhausted)
+    W = max(1, min(EMBED_INFLIGHT_CFG, 16, live_keys))
+    pf_pool = None
+    if W > 1:
+        from concurrent.futures import ThreadPoolExecutor
+        pf_pool = ThreadPoolExecutor(max_workers=W, thread_name_prefix='embed-req')
+    pf_map = {}          # position in ids -> request that is in flight (or finished but not yet used)
+    pf_state = {'cursor': key_index, 'last_wait_log': 0.0}
+    extra_done = set()   # ids stored while draining at the end of a run (outside the in-order progress)
+    run_t0 = time.monotonic()
+    batches_ok = 0
+    req_secs_sum = 0.0
+    key_used = {}
+    print(f"[EMBED] run start: {len(ids)} slides in {n_batches} batches of {EMBED_BATCH_SIZE}; "
+          f"{live_keys} live keys; in flight: {W}"
+          + (f" (embed_inflight={EMBED_INFLIGHT_CFG} lowered to the number of live keys)" if EMBED_INFLIGHT_CFG > W and W > 1 else "")
+          + f"; each key rests {key_rest}s after its own batch.")
+
+    def _store_batch(rows, vectors):
+        """Writes one finished batch (embeddings, vec_embeddings, vec_embeddings_bin, per-book counts)."""
+        nonlocal stored, vec_synced, vec_sync_error
+        batch_ids = [r[0] for r in rows]
+        batch_book_ids = [r[1] for r in rows]
+        db_rows = [(sid, bid, json.dumps(vec), model_tag)
+                   for sid, bid, vec in zip(batch_ids, batch_book_ids, vectors)]
+        c.executemany(
+            "INSERT OR REPLACE INTO embeddings (slide_id, book_id, vector, model) VALUES (?,?,?,?)",
+            db_rows
+        )
+        # Keep vec_embeddings (the fast, binary lookup table used by
+        # retrieve_via_embeddings) in sync as embeddings are written,
+        # rather than needing a separate rebuild step afterwards. Silently
+        # skipped if the table doesn't exist yet (e.g. the one-time
+        # migration script hasn't been run) — embeddings itself is always
+        # the source of truth, so nothing is lost, and running the
+        # migration script later will pick these rows up too.
+        if VEC_AVAILABLE:
+            try:
+                c.executemany(
+                    "INSERT OR REPLACE INTO vec_embeddings(rowid, embedding, book_id) VALUES (?, ?, ?)",
+                    [(sid, sqlite_vec.serialize_float32(vec), bid)
+                     for sid, bid, vec in zip(batch_ids, batch_book_ids, vectors)]
+                )
+                vec_synced += len(db_rows)
+            except sqlite3.OperationalError as e:
+                vec_sync_error = str(e)  # reported once in the final summary below
+            # Compact 1-bit index (see build_binary_index.py): kept in sync the
+            # same way; skipped silently if it hasn't been built yet.
+            try:
+                c.executemany(
+                    "INSERT OR REPLACE INTO vec_embeddings_bin(rowid, embedding, book_id) "
+                    "VALUES (?, vec_quantize_binary(?), ?)",
+                    [(sid, sqlite_vec.serialize_float32(vec), bid)
+                     for sid, bid, vec in zip(batch_ids, batch_book_ids, vectors)]
+                )
+            except sqlite3.OperationalError:
+                pass
+        conn.commit()
+        stored += len(db_rows)
+
+        # Refresh the per-book embedded_count cache (see migrate_db) for
+        # just the book(s) touched by this batch — a cheap, book-scoped
+        # COUNT via idx_embeddings_book, not the old library-wide
+        # GROUP BY that /api/books used to run on every page load.
+        for touched_book_id in set(batch_book_ids):
+            c.execute(
+                "UPDATE books SET embedded_count = (SELECT COUNT(*) FROM embeddings WHERE book_id=?) WHERE id=?",
+                (touched_book_id, touched_book_id)
+            )
+        conn.commit()
+
+        return batch_ids
+
+    def _pf_busy():
+        return {e['key'] for e in pf_map.values() if not e['fut'].done()}
+
+    def _pf_request(texts, kidx):
+        t0 = time.monotonic()
+        res = embed_batch_classified(texts, keys[kidx])
+        last_done[kidx] = time.monotonic()      # the key's rest period starts when its request ends
+        return res, time.monotonic() - t0
+
+    def _pf_result(entry):
+        try:
+            return entry['fut'].result()
+        except Exception as e:                  # a worker crashed unexpectedly: treat it like a transient failure
+            return (None, 'transient', f'{type(e).__name__}: {e}'), 0.0
+
+    def _pf_fill(base):
+        """Starts requests for the batches after `base` on keys that are rested and not busy, keeping up to W in
+        flight. Never waits: if no key is free right now it simply returns and the main loop carries on."""
+        if pf_pool is None or all_keys_dead or fatal_error or _embed_stop_requested():
+            return
+        if len(keys) - len(exhausted) <= 1:
+            return
+        p = base
+        while p < len(ids):
+            inflight_now = sum(1 for e in pf_map.values() if not e['fut'].done())
+            if inflight_now >= W or len(pf_map) >= 4 * W:
+                break
+            if p not in pf_map:
+                sub_p = ids[p:p + EMBED_BATCH_SIZE]
+                busy = _pf_busy()
+                k, wait = _pick_rested_key(pf_state['cursor'], exhausted, transient_failed | busy,
+                                           last_done, len(keys), key_rest)
+                if wait > 0 or k in exhausted or k in transient_failed or k in busy:
+                    break
+                rows_p = _fetch_slide_texts(c, sub_p)
+                if rows_p:
+                    pf_state['cursor'] = k
+                    pf_map[p] = {'fut': pf_pool.submit(_pf_request, [r[2] for r in rows_p], k),
+                                 'rows': rows_p, 'sub': sub_p, 'key': k, 'pos': p, 't0': time.monotonic()}
+            p += EMBED_BATCH_SIZE
+
+    def _pf_wait(entry):
+        """True once the request has finished; False if a pause/cancel arrived first."""
+        beat = time.monotonic()
+        while not entry['fut'].done():
+            if _embed_stop_requested():
+                return False
+            _pf_fill(entry['pos'])
+            if time.monotonic() - beat >= 30:
+                beat = time.monotonic()
+                print(f"[EMBED] still waiting for batch {entry['pos'] // EMBED_BATCH_SIZE + 1}/{n_batches} "
+                      f"(key #{entry['key'] + 1}, {beat - entry['t0']:.0f}s so far); in flight: {len(_pf_busy())}")
+            time.sleep(0.2)
+        return True
+
+    def _log_wait(wait):
+        if wait >= 2 and time.monotonic() - pf_state['last_wait_log'] >= 20:
+            pf_state['last_wait_log'] = time.monotonic()
+            print(f"[EMBED] all {len(keys) - len(exhausted)} live keys are resting or busy; "
+                  f"next one is free in {wait:.0f}s.")
+
+    def _log_batch_ok(n_rows, kidx, secs, pos):
+        nonlocal batches_ok, req_secs_sum
+        batches_ok += 1
+        req_secs_sum += secs
+        key_used[kidx] = key_used.get(kidx, 0) + 1
+        now = time.monotonic()
+        el = now - run_t0
+        rate = batches_ok / el * 60 if el > 0 else 0.0
+        left_batches = max(0, len(ids) - stored - rejected) / EMBED_BATCH_SIZE
+        eta = _fmt_dur(left_batches / rate * 60) if rate > 0 else '?'
+        live = len(keys) - len(exhausted)
+        resting = sum(1 for k in range(len(keys)) if k not in exhausted and last_done.get(k, -1e9) + key_rest > now)
+        print(f"[EMBED] batch {pos}/{n_batches} OK  key #{kidx + 1}  {n_rows} slides  {secs:.1f}s | "
+              f"{stored}/{len(ids)} ({stored * 100 // max(1, len(ids))}%) | {rate:.1f} batches/min | ETA {eta} | "
+              f"keys: {live} live, {resting} resting, {len(_pf_busy())} in flight")
+
+    def _pf_drain():
+        """End of the run: wait for requests still out and store those that succeeded, so no request that
+        was already sent (and counted against the daily quota) is wasted."""
+        if pf_pool is None:
+            return
+        if pf_map:
+            print(f"[EMBED] waiting for {len(pf_map)} request(s) still in flight; the ones that succeed are saved.")
+        for pos in sorted(pf_map):
+            entry = pf_map[pos]
+            (vectors, kind, detail), secs = _pf_result(entry)
+            if kind is None:
+                _store_batch(entry['rows'], vectors)
+                extra_done.update(entry['sub'])
+                _log_batch_ok(len(entry['rows']), entry['key'], secs, pos // EMBED_BATCH_SIZE + 1)
+            else:
+                print(f"[EMBED] batch {pos // EMBED_BATCH_SIZE + 1}: in-flight request ended with '{kind}' after "
+                      f"{secs:.0f}s - not stored, it will be redone later. ({(detail or '')[:120]})")
+        pf_map.clear()
+        pf_pool.shutdown(wait=False)
+
+    def _log_run_summary(paused_, dead_, fatal_, remaining_):
+        el = time.monotonic() - run_t0
+        state = ('paused/stopped' if paused_ else 'stopped: all keys exhausted' if dead_
+                 else 'stopped: error' if fatal_ else 'finished')
+        avg = req_secs_sum / batches_ok if batches_ok else 0.0
+        rate = batches_ok / el * 60 if el > 0 else 0.0
+        if len(key_used) > 8:
+            counts = key_used.values()
+            usage = f"{len(key_used)} keys used, {min(counts)}-{max(counts)} batches each"
+        else:
+            usage = ' '.join(f"#{k + 1}x{n}" for k, n in sorted(key_used.items()))
+        print(f"[EMBED] run {state}: {stored} slides stored in {batches_ok} batches over {_fmt_dur(el)} "
+              f"(avg request {avg:.1f}s, {rate:.1f} batches/min); {len(remaining_)} slides left; "
+              f"batches per key: {usage or '-'}")
+
     i = 0  # position in ids — only advances once a whole batch is handled
     while i < len(ids):
         # Pause/cancel is also checked before every sub-request, inside every
@@ -3808,6 +4109,9 @@ def _run_embedding_job_body():
 
         if all_keys_dead:
             break
+
+        _pf_fill(i)                    # in-flight mode: keep the next batches' requests going
+        pf_head = pf_map.get(i)        # this batch's first request, if it is already out
 
         batch_done = set()
         stack = [ids[i:i + EMBED_BATCH_SIZE]]  # sub-batches still to do; a refused batch is split in halves
@@ -3823,73 +4127,44 @@ def _run_embedding_job_body():
                 batch_done.update(sub)  # all deleted/emptied since the survey
                 continue
 
-            if not force_key:
-                key_index, wait = _pick_rested_key(key_index, exhausted, transient_failed, last_done,
-                                                   len(keys), key_rest)
-                if wait > 0 and _embed_sleep(wait):
-                    stack.append(sub)
+            if pf_head is not None:
+                # In-flight mode: the first request of this batch is already out (or finished) on its own key.
+                pf_used, pf_head = pf_head, None
+                if not _pf_wait(pf_used):
+                    stack.append(sub)      # pause/cancel arrived first; the request stays in pf_map and is drained below
                     paused = True
                     aborted = True
                     break
-            force_key = False
-            current_key = keys[key_index]
-            vectors, kind, detail = embed_batch_classified([r[2] for r in rows], current_key)
-            last_done[key_index] = time.monotonic()
+                pf_map.pop(pf_used['pos'], None)
+                (vectors, kind, detail), req_secs = _pf_result(pf_used)
+                rows = pf_used['rows']
+                key_index = pf_used['key']     # any failure below is charged to the key that made the request
+                force_key = False
+            else:
+                if not force_key:
+                    key_index, wait = _pick_rested_key(key_index, exhausted, transient_failed | _pf_busy(),
+                                                       last_done, len(keys), key_rest)
+                    if wait > 0:
+                        _log_wait(wait)
+                        if _embed_sleep(wait):
+                            stack.append(sub)
+                            paused = True
+                            aborted = True
+                            break
+                force_key = False
+                current_key = keys[key_index]
+                t_req = time.monotonic()
+                vectors, kind, detail = embed_batch_classified([r[2] for r in rows], current_key)
+                req_secs = time.monotonic() - t_req
+                last_done[key_index] = time.monotonic()
 
             if kind is None:
                 consecutive_failures = 0
                 transient_failed.clear()
                 bad_streak = []
-                batch_ids = [r[0] for r in rows]
-                batch_book_ids = [r[1] for r in rows]
-                db_rows = [(sid, bid, json.dumps(vec), EMBEDDING_PROVIDER)
-                           for sid, bid, vec in zip(batch_ids, batch_book_ids, vectors)]
-                c.executemany(
-                    "INSERT OR REPLACE INTO embeddings (slide_id, book_id, vector, model) VALUES (?,?,?,?)",
-                    db_rows
-                )
-                # Keep vec_embeddings (the fast, binary lookup table used by
-                # retrieve_via_embeddings) in sync as embeddings are written,
-                # rather than needing a separate rebuild step afterwards. Silently
-                # skipped if the table doesn't exist yet (e.g. the one-time
-                # migration script hasn't been run) — embeddings itself is always
-                # the source of truth, so nothing is lost, and running the
-                # migration script later will pick these rows up too.
-                if VEC_AVAILABLE:
-                    try:
-                        c.executemany(
-                            "INSERT OR REPLACE INTO vec_embeddings(rowid, embedding, book_id) VALUES (?, ?, ?)",
-                            [(sid, sqlite_vec.serialize_float32(vec), bid)
-                             for sid, bid, vec in zip(batch_ids, batch_book_ids, vectors)]
-                        )
-                        vec_synced += len(db_rows)
-                    except sqlite3.OperationalError as e:
-                        vec_sync_error = str(e)  # reported once in the final summary below
-                    # Compact 1-bit index (see build_binary_index.py): kept in sync the
-                    # same way; skipped silently if it hasn't been built yet.
-                    try:
-                        c.executemany(
-                            "INSERT OR REPLACE INTO vec_embeddings_bin(rowid, embedding, book_id) "
-                            "VALUES (?, vec_quantize_binary(?), ?)",
-                            [(sid, sqlite_vec.serialize_float32(vec), bid)
-                             for sid, bid, vec in zip(batch_ids, batch_book_ids, vectors)]
-                        )
-                    except sqlite3.OperationalError:
-                        pass
-                conn.commit()
-                stored += len(db_rows)
+                _store_batch(rows, vectors)
                 batch_done.update(sub)
-
-                # Refresh the per-book embedded_count cache (see migrate_db) for
-                # just the book(s) touched by this batch — a cheap, book-scoped
-                # COUNT via idx_embeddings_book, not the old library-wide
-                # GROUP BY that /api/books used to run on every page load.
-                for touched_book_id in set(batch_book_ids):
-                    c.execute(
-                        "UPDATE books SET embedded_count = (SELECT COUNT(*) FROM embeddings WHERE book_id=?) WHERE id=?",
-                        (touched_book_id, touched_book_id)
-                    )
-                conn.commit()
+                _log_batch_ok(len(rows), key_index, req_secs, i // EMBED_BATCH_SIZE + 1)
 
                 with _embed_job_lock:
                     _embed_job['embedded'] = stored
@@ -3933,7 +4208,7 @@ def _run_embedding_job_body():
 
             if kind in ('quota', 'auth'):
                 consecutive_failures += 1
-                print(f"[WARN] Batch {i // EMBED_BATCH_SIZE + 1} failed with key #{key_index + 1} "
+                print(f"[WARN] Batch {i // EMBED_BATCH_SIZE + 1} failed with key #{key_index + 1} after {req_secs:.1f}s "
                       f"({kind}; consecutive failures: {consecutive_failures}/{KEY_EXHAUST_THRESHOLD})")
                 stack.append(sub)  # retry this same work with the current or new key
                 force_key = True
@@ -3959,7 +4234,7 @@ def _run_embedding_job_body():
                 # in case the problem clears up while it rotates.
                 transient_failed.add(key_index)
                 print(f"[WARN] Batch {i // EMBED_BATCH_SIZE + 1}: key #{key_index + 1} failed transiently "
-                      f"after {EMBED_TRANSIENT_TRIES_CFG} tries ({detail[:160]}).")
+                      f"after {EMBED_TRANSIENT_TRIES_CFG} tries, {req_secs:.0f}s ({detail[:160]}).")
                 stack.append(sub)
                 untried = [k for k in range(len(keys)) if k not in exhausted and k not in transient_failed]
                 if not untried:
@@ -4001,13 +4276,15 @@ def _run_embedding_job_body():
 
     # Whatever was not handled when the loop ended (pause, cancel, dead keys,
     # fatal error). For a run that finished on its own this is empty.
-    remaining = [sid for sid in ids[i:] if sid not in batch_done]
+    _pf_drain()     # in-flight mode: wait for requests still out and save the ones that succeeded
+    remaining = [sid for sid in ids[i:] if sid not in batch_done and sid not in extra_done]
     if paused or all_keys_dead or fatal_error:
         skipped = len(remaining)
     fingerprint_now = _slides_fingerprint(c) if paused else None
 
     conn.commit()
     conn.close()
+    _log_run_summary(paused, all_keys_dead, fatal_error, remaining)
 
     if not VEC_AVAILABLE:
         print("[WARN] sqlite-vec not installed — new embeddings were NOT synced to "
@@ -4070,6 +4347,8 @@ def _run_embedding_job_body():
                     status='done' if not all_keys_dead else 'partial',
                     **common
                 )
+                if not all_keys_dead:
+                    _rebuild_marker_clear()
 
 
 def cosine_similarity(a, b):
@@ -4933,6 +5212,81 @@ def embed_start():
             _embed_job['status'] = 'idle'
         release_library_write_lock()
         raise
+    return jsonify({'status': 'ok'})
+
+
+@app.route('/api/embed/rebuild/check', methods=['POST'])
+def embed_rebuild_check():
+    """Step 1 of the library-wide re-embed: embeds ONE slide with the model now configured, to prove it works
+    and learn its vector size. Changes nothing."""
+    with _embed_job_lock:
+        if _embed_job['running']:
+            return jsonify({'status': 'error', 'message': 'عملية بناء التمثيلات تعمل بالفعل.'}), 409
+    if EMBEDDING_PROVIDER is None or not GEMINI_EMBED_KEYS:
+        return jsonify({'status': 'error', 'message': 'لا توجد مفاتيح API مضبوطة للتمثيلات الدلالية.'}), 400
+    conn = db_connect()
+    try:
+        c = conn.cursor()
+        c.execute("SELECT plain_text FROM slides WHERE plain_text IS NOT NULL AND plain_text != '' ORDER BY id LIMIT 1")
+        row = c.fetchone()
+        c.execute("SELECT COUNT(*) FROM slides WHERE plain_text IS NOT NULL AND plain_text != ''")
+        n_slides = c.fetchone()[0]
+        c.execute("SELECT COUNT(*) FROM embeddings")
+        n_emb = c.fetchone()[0]
+    finally:
+        conn.close()
+    if not row:
+        return jsonify({'status': 'error', 'message': 'لا توجد صفحات نصية في المكتبة.'}), 400
+    text = row[0][:EMBED_MAX_CHARS]
+    last_kind, last_detail = None, ''
+    for key in list(GEMINI_EMBED_KEYS)[:5]:     # a few keys: some may already be out of quota for today
+        vectors, kind, detail = embed_batch_classified([text], key)
+        if kind is None and vectors and vectors[0]:
+            dim = len(vectors[0])
+            cur = _main_embedding_dim()
+            _rebuild_check_result.clear()
+            _rebuild_check_result.update(model=GEMINI_EMBED_MODEL, dim=dim, ts=time.time())
+            return jsonify({'status': 'ok', 'model': GEMINI_EMBED_MODEL, 'dim': dim, 'current_dim': cur,
+                            'size_changed': bool(cur and cur != dim), 'slides': n_slides, 'embedded': n_emb})
+        last_kind, last_detail = kind, detail
+        if kind in ('bad_request', 'fatal'):     # refused whatever the key: no point trying others
+            break
+    return jsonify({'status': 'error',
+                    'message': f'فشل اختبار النموذج «{GEMINI_EMBED_MODEL}». لم يُحذف شيء.\n'
+                               f'التفاصيل: {(last_detail or last_kind or "")[:300]}'}), 502
+
+
+@app.route('/api/embed/rebuild/start', methods=['POST'])
+def embed_rebuild_start():
+    """Step 2 (after the user's final confirmation): clears every embedding and rebuilds the whole library with
+    the configured model. Needs a successful /api/embed/rebuild/check from the last 30 minutes, whose vector
+    size it uses."""
+    chk = dict(_rebuild_check_result)
+    if (not chk.get('dim') or chk.get('model') != GEMINI_EMBED_MODEL or time.time() - chk.get('ts', 0) > 1800):
+        return jsonify({'status': 'error', 'message': 'انتهت صلاحية الاختبار. أعد المحاولة من البداية.'}), 400
+    with _embed_job_lock:
+        if _embed_job['running']:
+            return jsonify({'status': 'error', 'message': 'عملية بناء التمثيلات تعمل بالفعل.'}), 400
+        _embed_job['running'] = True
+        _embed_job['status'] = 'running'
+        _embed_job['message'] = None
+        _embed_job['_pause_requested'] = False
+        _embed_job['_cancel_requested'] = False
+        _embed_reset_run_state(also_excluded=True)   # a fresh run: no saved work list, no exhausted keys
+    if not acquire_library_write_lock('⚡ إعادة بناء التمثيلات'):
+        with _embed_job_lock:
+            _embed_job['running'] = False
+            _embed_job['status'] = 'idle'
+        return jsonify({'status': 'error', 'message': f"عملية أخرى قيد التنفيذ حالياً: {_library_write_state['label']}"}), 409
+    try:
+        threading.Thread(target=_run_rebuild_job, args=(chk['dim'],), daemon=True).start()
+    except Exception:
+        with _embed_job_lock:
+            _embed_job['running'] = False
+            _embed_job['status'] = 'idle'
+        release_library_write_lock()
+        raise
+    _rebuild_check_result.clear()
     return jsonify({'status': 'ok'})
 
 
